@@ -102,6 +102,26 @@ struct Row {
     search: String,
     kind: Rc<Vec<u16>>,
     icon: i32,
+    overlay: u32,
+    shortcut: bool,
+}
+
+impl Row {
+    fn extension_hidden(&self, show_extensions: bool) -> bool {
+        !self.entry.is_dir
+            && (!show_extensions
+                || (self.shortcut
+                    && self
+                        .entry
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))))
+    }
+}
+
+struct ListedEntry {
+    entry: fs::Entry,
+    shortcut: Option<shell::ShortcutInfo>,
 }
 
 #[derive(Clone)]
@@ -320,7 +340,7 @@ enum Completion {
     Listing {
         id: u64,
         request: u64,
-        result: io::Result<(Vec<fs::Entry>, usize)>,
+        result: io::Result<(Vec<ListedEntry>, usize)>,
     },
     Operation {
         result: io::Result<()>,
@@ -871,7 +891,7 @@ impl App {
             SendMessageW(
                 list,
                 LVM_SETCALLBACKMASK,
-                (LVIS_CUT | LVIS_STATEIMAGEMASK) as usize,
+                (LVIS_CUT | LVIS_STATEIMAGEMASK | LVIS_OVERLAYMASK) as usize,
                 0,
             );
             if SetWindowSubclass(list, Some(list_subclass), 1, 0) == 0 {
@@ -2285,6 +2305,29 @@ impl App {
             } else {
                 fs::list_dir(&path, hidden).map(|entries| (entries, 0))
             };
+            let result = result.and_then(|(entries, skipped)| {
+                let _apartment = if entries
+                    .iter()
+                    .any(|entry| !entry.is_dir && shell::is_shortcut_extension(&entry.path))
+                {
+                    Some(quick_access::Apartment::sta()?)
+                } else {
+                    None
+                };
+                let entries = entries
+                    .into_iter()
+                    .take_while(|_| !cancel.load(Ordering::Relaxed))
+                    .map(|entry| {
+                        let shortcut = if entry.is_dir {
+                            None
+                        } else {
+                            shell::shortcut_info(&entry.path)
+                        };
+                        ListedEntry { entry, shortcut }
+                    })
+                    .collect();
+                Ok((entries, skipped))
+            });
             if tx
                 .send(Completion::Listing {
                     id,
@@ -2362,12 +2405,20 @@ impl App {
                             self.tabs[index].skipped = skipped;
                             let rows = entries
                                 .into_iter()
-                                .map(|entry| {
-                                    let extension = entry
-                                        .path
-                                        .extension()
-                                        .map(|v| v.to_ascii_lowercase())
-                                        .unwrap_or_default();
+                                .map(|listed| {
+                                    let entry = listed.entry;
+                                    let shortcut = listed.shortcut;
+                                    let is_shortcut = shortcut.is_some();
+                                    let overlay = shortcut.as_ref().map_or(0, |info| info.overlay);
+                                    let extension = if is_shortcut {
+                                        OsString::from("lnk")
+                                    } else {
+                                        entry
+                                            .path
+                                            .extension()
+                                            .map(|v| v.to_ascii_lowercase())
+                                            .unwrap_or_default()
+                                    };
                                     let key = (
                                         entry.is_dir,
                                         if entry.is_dir {
@@ -2376,15 +2427,26 @@ impl App {
                                             extension.clone()
                                         },
                                     );
-                                    let icon =
-                                        *self.icons.entry(key.clone()).or_insert_with(|| {
-                                            shell::icon_index(&entry.path, entry.is_dir)
-                                        });
+                                    let icon = shortcut.map_or_else(
+                                        || {
+                                            *self.icons.entry(key.clone()).or_insert_with(|| {
+                                                shell::icon_index(&entry.path, entry.is_dir)
+                                            })
+                                        },
+                                        |info| info.icon,
+                                    );
                                     let kind = self
                                         .kinds
                                         .entry(key)
                                         .or_insert_with(|| {
-                                            Rc::new(shell::file_type(&entry.path, entry.is_dir))
+                                            Rc::new(shell::file_type(
+                                                if is_shortcut {
+                                                    Path::new("shortcut.lnk")
+                                                } else {
+                                                    &entry.path
+                                                },
+                                                entry.is_dir,
+                                            ))
                                         })
                                         .clone();
                                     Row {
@@ -2393,6 +2455,8 @@ impl App {
                                         kind,
                                         entry,
                                         icon,
+                                        overlay,
+                                        shortcut: is_shortcut,
                                     }
                                 })
                                 .collect();
@@ -2814,8 +2878,22 @@ impl App {
                 } else {
                     self.navigate(path);
                 }
-            } else if let Err(err) = shell::open(&path) {
-                error(self.hwnd, err);
+            } else {
+                match shell::folder_shortcut_target(&path) {
+                    Ok(Some(target)) => {
+                        if new_tab {
+                            self.add_tab(target);
+                        } else {
+                            self.navigate(target);
+                        }
+                    }
+                    Ok(None) => {
+                        if let Err(err) = shell::open(&path) {
+                            error(self.hwnd, err);
+                        }
+                    }
+                    Err(err) => error(self.hwnd, err),
+                }
             }
         }
     }
@@ -3654,7 +3732,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     Some(RenameTarget {
                         tab_id: display.tab_id,
                         path: row.entry.path.clone(),
-                        suffix: if !display.show_extensions && !row.entry.is_dir {
+                        suffix: if row.extension_hidden(display.show_extensions) {
                             row.entry
                                 .path
                                 .extension()
@@ -3720,7 +3798,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                                 }
                                 cell.slice()
                             }
-                            _ if !display.show_extensions && !row.entry.is_dir => {
+                            _ if row.extension_hidden(display.show_extensions) => {
                                 let name = Path::new(&row.entry.name)
                                     .file_stem()
                                     .unwrap_or(&row.entry.name);
@@ -3746,6 +3824,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         if info.item.stateMask & LVIS_CUT != 0 {
                             info.item.state = (info.item.state & !LVIS_CUT)
                                 | if row.entry.hidden { LVIS_CUT } else { 0 };
+                        }
+                        if info.item.stateMask & LVIS_OVERLAYMASK != 0 {
+                            info.item.state = (info.item.state & !LVIS_OVERLAYMASK) | row.overlay;
                         }
                         if info.item.stateMask & LVIS_STATEIMAGEMASK != 0 {
                             let selected = SendMessageW(
@@ -4403,6 +4484,38 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_extension_visibility_follows_shell_and_user_settings() {
+        let mut row = Row {
+            entry: fs::Entry {
+                name: OsString::from("folder.LNK"),
+                path: PathBuf::from(r"C:\links\folder.LNK"),
+                is_dir: false,
+                size: 0,
+                modified: None,
+                hidden: false,
+            },
+            name: wide("folder.LNK"),
+            search: "folder.lnk".into(),
+            kind: Rc::new(vec![0]),
+            icon: 0,
+            overlay: 1 << 8,
+            shortcut: true,
+        };
+        assert!(row.extension_hidden(true));
+        assert!(row.extension_hidden(false));
+
+        row.entry.name = OsString::from("folder.link");
+        row.entry.path = PathBuf::from(r"C:\links\folder.link");
+        assert!(!row.extension_hidden(true));
+        assert!(row.extension_hidden(false));
+
+        row.shortcut = false;
+        assert!(!row.extension_hidden(true));
+        row.entry.is_dir = true;
+        assert!(!row.extension_hidden(false));
+    }
 
     fn sidebar_place(label: &str, path: Option<&str>, quick: bool) -> Place {
         Place {

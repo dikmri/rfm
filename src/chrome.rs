@@ -96,6 +96,14 @@ struct Tabs {
     wheel: i32,
     hot: Hit,
     down: Hit,
+    buffered: bool,
+}
+impl Drop for Tabs {
+    fn drop(&mut self) {
+        if self.buffered {
+            unsafe { BufferedPaintUnInit() };
+        }
+    }
 }
 enum Kind {
     Tabs(Tabs),
@@ -327,6 +335,43 @@ unsafe fn client_layout(hwnd: HWND, style: Style, tabs: &Tabs) -> Layout {
     GetClientRect(hwnd, &mut r);
     layout(r.right, r.bottom, tabs.labels.len(), style)
 }
+unsafe fn invalidate_tab_hit(hwnd: HWND, l: &Layout, scroll: i32, target: Hit) {
+    let area = match target {
+        Hit::Tab(i) | Hit::Close(i) => {
+            let tab = tab_rect(l, i, scroll);
+            let mut clipped: RECT = zeroed();
+            if IntersectRect(&mut clipped, &tab, &l.view) == 0 {
+                return;
+            }
+            clipped
+        }
+        Hit::New => l.plus,
+        Hit::Left => l.left,
+        Hit::Right => l.right,
+        Hit::None => return,
+    };
+    InvalidateRect(hwnd, &area, 0);
+}
+
+unsafe fn invalidate_tab_changes(hwnd: HWND, ptr: *mut State, previous: (Hit, Hit, i32)) {
+    let Kind::Tabs(tabs) = &(*ptr).kind else {
+        return;
+    };
+    if previous == (tabs.hot, tabs.down, tabs.scroll) {
+        return;
+    }
+    if previous.2 != tabs.scroll {
+        InvalidateRect(hwnd, null(), 0);
+        return;
+    }
+    let style = (*ptr).style;
+    let geometry = client_layout(hwnd, style, tabs);
+    invalidate_tab_hit(hwnd, &geometry, tabs.scroll, previous.0);
+    if tabs.hot != previous.0 {
+        invalidate_tab_hit(hwnd, &geometry, tabs.scroll, tabs.hot);
+    }
+}
+
 unsafe fn reveal(hwnd: HWND, ptr: *mut State) {
     let style = (*ptr).style;
     if let Kind::Tabs(tabs) = &mut (*ptr).kind {
@@ -385,6 +430,7 @@ pub fn create_tabs(parent: HWND, id: usize, style: Style) -> HWND {
                 wheel: 0,
                 hot: Hit::None,
                 down: Hit::None,
+                buffered: BufferedPaintInit() >= 0,
             }),
         }));
         if SetPropW(hwnd, STATE, ptr as HANDLE) == 0 {
@@ -558,13 +604,35 @@ unsafe fn tabs_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    let Kind::Tabs(tabs) = &(*ptr).kind else {
+        return DefWindowProcW(hwnd, msg, w, l);
+    };
+    let previous = (tabs.hot, tabs.down, tabs.scroll);
     match msg {
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
-            let saved = SaveDC(dc);
-            paint_tabs(hwnd, dc, ptr);
-            RestoreDC(dc, saved);
+            // Present background, icons and text together; never expose the
+            // intermediate background-only frame during hover transitions.
+            let mut buffer_dc = null_mut();
+            let buffer = if tabs.buffered {
+                BeginBufferedPaint(
+                    dc,
+                    &ps.rcPaint,
+                    BPBF_COMPATIBLEBITMAP,
+                    null(),
+                    &mut buffer_dc,
+                )
+            } else {
+                0
+            };
+            let paint_dc = if buffer != 0 { buffer_dc } else { dc };
+            let saved = SaveDC(paint_dc);
+            paint_tabs(hwnd, paint_dc, ptr);
+            RestoreDC(paint_dc, saved);
+            if buffer != 0 {
+                EndBufferedPaint(buffer, 1);
+            }
             EndPaint(hwnd, &ps);
             0
         }
@@ -654,7 +722,7 @@ unsafe fn tabs_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 _ => {}
             }
-            InvalidateRect(hwnd, null(), 0);
+            invalidate_tab_changes(hwnd, ptr, previous);
             0
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -674,7 +742,7 @@ unsafe fn tabs_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tabs.hot = Hit::None;
                 }
             }
-            InvalidateRect(hwnd, null(), 0);
+            invalidate_tab_changes(hwnd, ptr, previous);
             0
         }
         WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -684,7 +752,7 @@ unsafe fn tabs_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tabs.down = Hit::None;
                 }
             }
-            InvalidateRect(hwnd, null(), 0);
+            invalidate_tab_changes(hwnd, ptr, previous);
             0
         }
         WM_NCDESTROY => {
@@ -840,8 +908,9 @@ pub fn draw_button(item: &DRAWITEMSTRUCT) -> bool {
         let saved = SaveDC(dc);
         let r = item.rcItem;
         fill(dc, r, WHITE);
-        let pressed = item.itemState & ODS_SELECTED != 0;
-        let disabled = item.itemState & ODS_DISABLED != 0;
+        let disabled = item.itemState & ODS_DISABLED != 0 || IsWindowEnabled(item.hwndItem) == 0;
+        let pressed = !disabled && item.itemState & ODS_SELECTED != 0;
+        let hot = !disabled && *hot;
         let role = icons::from_glyph(*glyph);
         let navigation = matches!(
             role,
@@ -853,7 +922,7 @@ pub fn draw_button(item: &DRAWITEMSTRUCT) -> bool {
             r.right - px(style, 2),
             r.bottom - px(style, 2),
         );
-        if !disabled && (*hot || pressed) {
+        if hot || pressed {
             if navigation {
                 fill(
                     dc,
@@ -893,7 +962,7 @@ pub fn draw_button(item: &DRAWITEMSTRUCT) -> bool {
             let x = icon.left + (icon.right - icon.left - size) / 2;
             let y = icon.top + (icon.bottom - icon.top - size) / 2;
             let bounds = rect(x, y, x + size, y + size);
-            if !role.is_some_and(|icon| icons::draw(dc, icon, bounds, !disabled, *hot, pressed)) {
+            if !role.is_some_and(|icon| icons::draw(dc, icon, bounds, !disabled, hot, pressed)) {
                 text(dc, style.icons, &[*glyph], bounds, color, DT_CENTER);
             }
         }
@@ -1220,7 +1289,15 @@ unsafe fn control_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // off-screen surface, including the empty area below the last row.
             return 1;
         }
-        WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS => {
+        WM_ENABLE => {
+            if w == 0
+                && let Kind::Button { hot, .. } = &mut (*ptr).kind
+            {
+                *hot = false;
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
             InvalidateRect(hwnd, null(), 0);
         }
         WM_NCDESTROY => {
@@ -1241,4 +1318,180 @@ unsafe fn control_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         _ => {}
     }
     DefSubclassProc(hwnd, msg, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Window(HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn navigation_disabled_draw_stays_pale_and_repaints_on_enable() {
+        unsafe {
+            let parent = Window(CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                80,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            ));
+            assert!(!parent.0.is_null());
+            let style = Style {
+                font: GetStockObject(DEFAULT_GUI_FONT) as HFONT,
+                icons: GetStockObject(DEFAULT_GUI_FONT) as HFONT,
+                dpi: 96,
+            };
+            icons::prepare(parent.0, crate::settings::IconTheme::Windows, 96).unwrap();
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = 32;
+            info.bmiHeader.biHeight = -32;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut pixels = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+            assert!(!bitmap.is_null());
+            let previous = SelectObject(dc, bitmap);
+            let snapshot = || {
+                GdiFlush();
+                std::slice::from_raw_parts(pixels as *const u32, 32 * 32)
+                    .iter()
+                    .map(|pixel| pixel & 0x00ff_ffff)
+                    .collect::<Vec<_>>()
+            };
+            for (id, glyph) in [(1, 0xE72B), (2, 0xE72A)] {
+                let hwnd = create_button(parent.0, id, glyph, "", "", style);
+                assert!(!hwnd.is_null());
+                MoveWindow(hwnd, 0, 0, 32, 32, 0);
+                let mut item: DRAWITEMSTRUCT = zeroed();
+                item.hwndItem = hwnd;
+                item.hDC = dc;
+                item.rcItem = rect(0, 0, 32, 32);
+                assert!(draw_button(&item));
+                let enabled = snapshot();
+                let enabled_darkest = enabled.iter().map(|pixel| pixel & 255).min().unwrap();
+                assert!(enabled_darkest <= 128, "enabled navigation must be dark");
+
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, (16 << 16) | 16);
+                ValidateRect(hwnd, null());
+                EnableWindow(hwnd, 0);
+                assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+                assert!(matches!(
+                    &(*state(hwnd)).kind,
+                    Kind::Button { hot: false, .. }
+                ));
+                item.itemState = ODS_DISABLED;
+                assert!(draw_button(&item));
+                let disabled = snapshot();
+                let disabled_darkest = disabled.iter().map(|pixel| pixel & 255).min().unwrap();
+                assert!(disabled_darkest < 255, "disabled arrow must remain visible");
+                assert!(
+                    disabled_darkest >= enabled_darkest + 60,
+                    "disabled navigation must be visibly paler"
+                );
+
+                // Stale hover/pressed flags must not revive a disabled icon.
+                if let Kind::Button { hot, .. } = &mut (*state(hwnd)).kind {
+                    *hot = true;
+                }
+                item.itemState = ODS_DISABLED | ODS_SELECTED;
+                assert!(draw_button(&item));
+                assert_eq!(snapshot(), disabled);
+                // The real HWND state also wins over a stale owner-draw state.
+                item.itemState = ODS_SELECTED;
+                assert!(draw_button(&item));
+                assert_eq!(snapshot(), disabled);
+
+                SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+                ValidateRect(hwnd, null());
+                EnableWindow(hwnd, 1);
+                assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+                item.itemState = 0;
+                assert!(draw_button(&item));
+                assert_eq!(snapshot(), enabled);
+            }
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            icons::shutdown();
+        }
+    }
+
+    #[test]
+    fn tab_hover_repaints_only_changed_tabs() {
+        unsafe {
+            let parent = Window(CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                800,
+                100,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            ));
+            assert!(!parent.0.is_null());
+            let style = Style {
+                font: GetStockObject(DEFAULT_GUI_FONT) as HFONT,
+                icons: GetStockObject(DEFAULT_GUI_FONT) as HFONT,
+                dpi: 96,
+            };
+            let hwnd = create_tabs(parent.0, 1, style);
+            assert!(!hwnd.is_null());
+            MoveWindow(hwnd, 0, 0, 800, 24, 0);
+            set_tabs(hwnd, &[wide("One"), wide("Two"), wide("Three")], 0);
+            let geometry = client_layout(
+                hwnd,
+                style,
+                match &(*state(hwnd)).kind {
+                    Kind::Tabs(tabs) => tabs,
+                    _ => unreachable!(),
+                },
+            );
+            let send_move = |index| {
+                let area = tab_rect(&geometry, index, 0);
+                let x = (area.left + area.right) / 2;
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, ((12 << 16) | x) as LPARAM);
+            };
+            let mut dirty: RECT = zeroed();
+            ValidateRect(hwnd, null());
+            send_move(0);
+            assert_ne!(GetUpdateRect(hwnd, &mut dirty, 0), 0);
+            assert!(dirty.right <= tab_rect(&geometry, 0, 0).right);
+
+            ValidateRect(hwnd, null());
+            send_move(0);
+            assert_eq!(GetUpdateRect(hwnd, &mut dirty, 0), 0);
+
+            send_move(1);
+            assert_ne!(GetUpdateRect(hwnd, &mut dirty, 0), 0);
+            assert!(dirty.right <= tab_rect(&geometry, 1, 0).right);
+
+            ValidateRect(hwnd, null());
+            SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+            assert_ne!(GetUpdateRect(hwnd, &mut dirty, 0), 0);
+            assert!(dirty.left >= tab_rect(&geometry, 1, 0).left);
+            assert!(dirty.right <= tab_rect(&geometry, 1, 0).right);
+        }
+    }
 }

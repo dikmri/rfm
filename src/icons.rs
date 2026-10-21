@@ -48,7 +48,7 @@ pub enum Icon {
 }
 
 const COUNT: usize = Icon::More as usize + 1;
-const NAV_PARTS: [i32; 3] = [NAV_BACKBUTTON, NAV_FORWARDBUTTON, NAV_MENUBUTTON];
+const NAV_PARTS: [i32; 1] = [NAV_MENUBUTTON];
 const GLYPHS: [u16; COUNT] = [
     0xE72B, 0xE72A, 0xE74A, 0xE72C, 0xE70D, 0xE7F4, 0xE896, 0xE8A5, 0xEB9F, 0xE8D6, 0xE714, 0xE8B7,
     0xE7F8, 0xE721, 0xE8F4, 0xE8C6, 0xE8C8, 0xE77F, 0xE8AC, 0xE74D, 0xE8CB, 0xE712,
@@ -58,7 +58,7 @@ struct Cache {
     theme: IconTheme,
     size: i32,
     navigation: HTHEME,
-    navigation_parts: [bool; 3],
+    navigation_parts: [bool; NAV_PARTS.len()],
     font: HFONT,
     navigation_font: HFONT,
     // The second half holds precomputed pale disabled images.
@@ -231,7 +231,7 @@ pub fn prepare(owner: HWND, theme: IconTheme, dpi: u32) -> io::Result<()> {
         theme,
         size: scaled(16, dpi),
         navigation: 0,
-        navigation_parts: [false; 3],
+        navigation_parts: [false; NAV_PARTS.len()],
         font: null_mut(),
         navigation_font: null_mut(),
         images: [null_mut(); COUNT * 2],
@@ -316,10 +316,11 @@ pub fn draw(dc: HDC, icon: Icon, bounds: RECT, enabled: bool, hot: bool, pressed
         };
         unsafe {
             if cache.theme == IconTheme::Windows {
+                // Navigation theme images own their colors: even a successful
+                // disabled-state draw need not be visibly paler. Back/Forward
+                // use the prepared MDL2 font below for deterministic contrast.
                 let part = match icon {
-                    Icon::Back => Some(0),
-                    Icon::Forward => Some(1),
-                    Icon::History => Some(2),
+                    Icon::History => Some(0),
                     _ => None,
                 };
                 if let Some(part) = part {
@@ -363,10 +364,9 @@ pub fn draw(dc: HDC, icon: Icon, bounds: RECT, enabled: bool, hot: bool, pressed
             if cache.theme != IconTheme::Windows {
                 return false;
             }
-            let navigation = matches!(
-                icon,
-                Icon::Back | Icon::Forward | Icon::Up | Icon::Refresh | Icon::History
-            );
+            // Back/Forward use the full 16px font to keep thin strokes legible,
+            // matching their drawing bounds and the other icon themes.
+            let navigation = matches!(icon, Icon::Up | Icon::Refresh | Icon::History);
             let font = if navigation {
                 cache.navigation_font
             } else {
@@ -376,7 +376,7 @@ pub fn draw(dc: HDC, icon: Icon, bounds: RECT, enabled: bool, hot: bool, pressed
             let previous_mode = SetBkMode(dc, TRANSPARENT as i32);
             let color = if !enabled {
                 0x00b8_b8b8
-            } else if hot || pressed {
+            } else if matches!(icon, Icon::Back | Icon::Forward) || hot || pressed {
                 0x0060_6060
             } else {
                 0x0070_7070

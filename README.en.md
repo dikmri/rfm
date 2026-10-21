@@ -48,6 +48,8 @@ Command-line folders take precedence over the configured startup location. rfm d
 ## Features
 
 - Independent tabs with navigation history, selection, scroll position, filtering, sorting, and view mode. Returning to a parent folder restores its position and selects the child folder you came from.
+- Windows shortcuts (`.lnk`, and valid Shell Links named `.link`) display their target icon and shortcut arrow. Folder links open inside rfm; file and application links open through Windows with their arguments and working directory preserved. As in Explorer, `.lnk` extensions stay hidden, while rename, delete, and other file operations act on the shortcut itself.
+- Tab hover updates use buffered painting limited to changed areas to avoid text flicker and repainting unrelated tabs.
 - Details, list, small-icon, and medium-icon views; natural name sorting with folders first; optional extensions, hidden files, and selection checkboxes.
 - A compact native menu bar, clickable breadcrumbs, editable full paths, back/forward history, and a resizable navigation pane. An optional compact command bar is available from the View menu.
 - Windows file icons, file type names, and UI fonts, with DPI-aware layout. File sizes are rounded up to KB.
@@ -82,6 +84,8 @@ Window size, position, and maximized state are saved on normal exit. Exiting whi
 Choose **Windows default (Explorer style)** (default), **Lucide**, or **Tabler** under Appearance. Unlike language changes, icon changes apply immediately when saved and persist across restarts.
 
 The Windows theme uses public theme APIs, actual known-folder icons, and Windows symbol fonts where necessary; it does not extract private Explorer images from DLLs. Lucide and Tabler replace navigation/search/command icons, tab and breadcrumb folders, and the six known-folder icons in the navigation pane. File-list icons, drives, and Quick Access entries with custom icons retain Windows system icons.
+
+Back and Forward buttons are pale when no history is available and dark when usable. Disabled buttons do not highlight on hover.
 
 The application icon and the optional icon themes are embedded in the executable at multiple resolutions. No adjacent `.ico` file, external icon directory, or runtime SVG renderer is needed. Third-party icon licenses are listed [below](#license).
 
@@ -199,6 +203,8 @@ $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-sta
 cargo +1.88.0 build --locked --release --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\rfm.exe
 ```
+
+`cargo build` alone updates only the debug executable, not an existing release executable. Build with the same configuration (`--release` and `--target`) as the executable you normally launch, and verify that output. Fixes tested in a debug build do not reach an existing release executable until it is rebuilt.
 
 GitHub Actions runs these checks and the release build on pushes to `main`, pull requests to `main`, and `v*` tags, using the hosted Windows runner's existing SDK. Distributed executables statically link the VC runtime. A release tag must exactly match `v` followed by the Cargo package version. The release job stages both assets in a draft GitHub Release, then publishes it as the latest release only after both uploads succeed. CI also uploads the executable and checksum as a workflow artifact. See each run's result in [Actions](https://github.com/dikmri/rfm/actions/workflows/windows.yml).
 
