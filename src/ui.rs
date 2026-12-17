@@ -3376,7 +3376,7 @@ impl App {
             return;
         }
         match id {
-            _ if self.current().is_overview() && FOLDER_ONLY_COMMANDS.contains(&id) => return,
+            _ if self.current().is_overview() && FOLDER_ONLY_COMMANDS.contains(&id) => (),
             ID_CHECK_UPDATES => self.check_updates(true),
             ID_SETTINGS => {
                 self.cancel_rename();
