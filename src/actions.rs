@@ -1,8 +1,10 @@
+use std::ffi::OsString;
 use std::io;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND as NativeHwnd, LPARAM,
@@ -21,13 +23,15 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL,
     CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO,
-    CMINVOKECOMMANDINFOEX, COPYENGINE_E_CANCELLED, COPYENGINE_E_USER_CANCELLED, DefSubclassProc,
-    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOFX_ADDUNDORECORD, FOFX_SHOWELEVATIONPROMPT,
-    FileOperation, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IFileOperation,
-    ILFindLastID, ILIsParent, IShellFolder, IShellItem, IShellItemArray, IThumbnailCache,
-    LocalThumbnailCache, RemoveWindowSubclass, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHBindToObject,
-    SHBindToParent, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
-    SHParseDisplayName, SetWindowSubclass, WTS_EXTRACT, WTS_SCALETOREQUESTEDSIZE,
+    CMINVOKECOMMANDINFOEX, COPYENGINE_E_CANCELLED, COPYENGINE_E_USER_CANCELLED,
+    COPYENGINE_S_COLLISIONRESOLVED, COPYENGINE_S_KEEP_BOTH, DefSubclassProc, FILEOPERATION_FLAGS,
+    FOF_ALLOWUNDO, FOFX_ADDUNDORECORD, FOFX_SHOWELEVATIONPROMPT, FileOperation, GCS_VERBW,
+    IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, ILFindLastID, ILIsParent, IShellFolder, IShellItem,
+    IShellItemArray, IThumbnailCache, LocalThumbnailCache, RemoveWindowSubclass, SEE_MASK_NOASYNC,
+    SEE_MASK_UNICODE, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
+    SHCreateShellItemArrayFromIDLists, SHParseDisplayName, SICHINT_CANONICAL, SIGDN_FILESYSPATH,
+    SetWindowSubclass, WTS_EXTRACT, WTS_SCALETOREQUESTEDSIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW,
@@ -35,8 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP,
     WM_MEASUREITEM, WM_MENUCHAR, WM_NCDESTROY,
 };
-use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PSTR, implement};
+use windows::core::{BOOL, ComObject, HRESULT, Interface, PCSTR, PCWSTR, PSTR, Ref, implement};
 use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
 const FIRST_SHELL_COMMAND: u32 = 1;
 const LAST_SHELL_COMMAND: u32 = 0x7fff;
@@ -50,13 +55,14 @@ pub const CONTEXT_MENU_FLAGS: u32 = CMF_NORMAL | CMF_EXPLORE;
 pub const TRANSFER_FLAGS: FILEOPERATION_FLAGS =
     FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_ADDUNDORECORD.0 | FOFX_SHOWELEVATIONPROMPT.0);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MenuAction {
     Canceled,
     Invoked,
     Open,
     OpenWindow,
     Rename,
+    Paste(Vec<PathBuf>),
     OpenInTab,
     PinToQuickAccess,
     OpenTerminal,
@@ -574,6 +580,17 @@ pub fn context_menu(
                 "The shell menu returned an invalid command."
             ))
         })?;
+    // Route background Paste through the same numbered-copy path as Ctrl+V.
+    // Leave virtual clipboard formats and other Shell operations to Explorer.
+    if selected.is_empty()
+        && command_verb(&context, offset).is_some_and(|verb| verb.eq_ignore_ascii_case("paste"))
+        && let Ok((paths, false)) = crate::shell::get_clipboard(owner.0)
+        && paths.len() == 1
+        && paths[0].parent() == Some(folder)
+        && paths[0].is_file()
+    {
+        return Ok(MenuAction::Paste(paths));
+    }
     if selected.len() == 1
         && let Some(verb) = command_verb(&context, offset)
     {
@@ -629,11 +646,192 @@ pub fn context_menu(
     Ok(MenuAction::Invoked)
 }
 
+fn numbered_copy_name<'a>(
+    source: &Path,
+    destination: &Path,
+    is_directory: bool,
+    reserved: &'a mut Vec<Vec<u16>>,
+) -> io::Result<&'a [u16]> {
+    let name = source.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("名前がありません", "The item has no name"),
+        )
+    })?;
+    let (stem, extension) = if is_directory {
+        (name, None)
+    } else {
+        (source.file_stem().unwrap_or(name), source.extension())
+    };
+    for number in 1_u64.. {
+        let mut candidate = OsString::from(stem);
+        candidate.push(format!("({number})"));
+        if let Some(extension) = extension {
+            candidate.push(".");
+            candidate.push(extension);
+        }
+        let wide: Vec<u16> = candidate.encode_wide().chain(Some(0)).collect();
+        if reserved.iter().any(|name| unsafe {
+            CompareStringOrdinal(
+                wide.as_ptr(),
+                wide.len() as i32,
+                name.as_ptr(),
+                name.len() as i32,
+                1,
+            ) == CSTR_EQUAL
+        }) {
+            continue;
+        }
+        match std::fs::symlink_metadata(destination.join(&candidate)) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        reserved.push(wide);
+        return Ok(reserved.last().unwrap());
+    }
+    Err(io::Error::other(tr!(
+        "コピーの連番を作成できませんでした。",
+        "Could not generate a numbered copy name."
+    )))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Transfer {
+    Copy,
+    Move,
+    Drop,
+}
+
+// A collision can arise between choosing a free name and PerformOperations.
+// Only the Shell knows which item it actually created after conflict resolution.
+#[implement(IFileOperationProgressSink)]
+struct DuplicateSink {
+    created: OnceLock<PathBuf>,
+}
+
+// A per-item sink must accept every other progress notification without
+// interfering with the Shell's progress, cancellation or error handling.
+macro_rules! accept_notifications {
+    ($($method:ident($($arg:ty),*);)*) => {
+        $(fn $method(&self, $(_: $arg),*) -> windows::core::Result<()> { Ok(()) })*
+    };
+}
+
+impl IFileOperationProgressSink_Impl for DuplicateSink_Impl {
+    accept_notifications! {
+        StartOperations();
+        FinishOperations(HRESULT);
+        PreRenameItem(u32, Ref<IShellItem>, &PCWSTR);
+        PostRenameItem(u32, Ref<IShellItem>, &PCWSTR, HRESULT, Ref<IShellItem>);
+        PreMoveItem(u32, Ref<IShellItem>, Ref<IShellItem>, &PCWSTR);
+        PostMoveItem(u32, Ref<IShellItem>, Ref<IShellItem>, &PCWSTR, HRESULT, Ref<IShellItem>);
+        PreCopyItem(u32, Ref<IShellItem>, Ref<IShellItem>, &PCWSTR);
+        PreDeleteItem(u32, Ref<IShellItem>);
+        PostDeleteItem(u32, Ref<IShellItem>, HRESULT, Ref<IShellItem>);
+        PreNewItem(u32, Ref<IShellItem>, &PCWSTR);
+        PostNewItem(u32, Ref<IShellItem>, &PCWSTR, &PCWSTR, u32, HRESULT, Ref<IShellItem>);
+        UpdateProgress(u32, u32);
+        ResetTimer();
+        PauseTimer();
+        ResumeTimer();
+    }
+
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        source: Ref<IShellItem>,
+        destination: Ref<IShellItem>,
+        _: &PCWSTR,
+        status: HRESULT,
+        created: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        if matches!(
+            status,
+            S_OK | COPYENGINE_S_COLLISIONRESOLVED | COPYENGINE_S_KEEP_BOTH
+        ) && let (Some(source), Some(destination), Some(item)) =
+            (source.as_ref(), destination.as_ref(), created.as_ref())
+            && unsafe { item.Compare(source, SICHINT_CANONICAL.0 as u32) }.is_ok_and(|v| v != 0)
+            && let Ok(parent) = unsafe { item.GetParent() }
+            && unsafe { parent.Compare(destination, SICHINT_CANONICAL.0 as u32) }
+                .is_ok_and(|v| v == 0)
+            && let Ok(text) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+            && !text.is_null()
+        {
+            let path = PathBuf::from(unsafe { OsString::from_wide(text.as_wide()) });
+            unsafe { CoTaskMemFree(Some(text.0.cast())) };
+            let _ = self.created.set(path);
+        }
+        Ok(())
+    }
+}
+
+fn queue_copies(
+    operation: &IFileOperation,
+    items: &IShellItemArray,
+    target: &IShellItem,
+    sources: &[PathBuf],
+    destination: &Path,
+    watch_duplicate: bool,
+) -> io::Result<Option<ComObject<DuplicateSink>>> {
+    let mut duplicate = None;
+    // Reserve batch source names too, so a generated name cannot collide with
+    // another item that has not yet been copied into the destination.
+    let mut reserved = None;
+    for (index, source) in sources.iter().enumerate() {
+        let (item, same_folder) = (|| -> windows::core::Result<_> {
+            let item = unsafe { items.GetItemAt(index as u32)? };
+            let parent = unsafe { item.GetParent()? };
+            let same_folder = unsafe { parent.Compare(target, SICHINT_CANONICAL.0 as u32)? } == 0;
+            Ok((item, same_folder))
+        })()
+        .map_err(|error| native_error(tr!("コピー元を取得", "Get copy source"), error))?;
+        let name = if same_folder {
+            let reserved = reserved.get_or_insert_with(|| {
+                sources
+                    .iter()
+                    .filter_map(|path| path.file_name())
+                    .map(|name| name.encode_wide().chain(Some(0)).collect())
+                    .collect()
+            });
+            let is_directory = std::fs::symlink_metadata(source)?.is_dir();
+            if watch_duplicate && sources.len() == 1 && !is_directory {
+                duplicate = Some(ComObject::new(DuplicateSink {
+                    created: OnceLock::new(),
+                }));
+            }
+            Some(numbered_copy_name(
+                source,
+                destination,
+                is_directory,
+                reserved,
+            )?)
+        } else {
+            None
+        };
+        let new_name = name
+            .as_ref()
+            .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
+        let sink = duplicate
+            .as_ref()
+            .map(|sink| sink.as_interface::<IFileOperationProgressSink>());
+        unsafe { operation.CopyItem(&item, target, new_name, sink.as_deref()) }
+            .map_err(|error| native_error(tr!("コピーを登録", "Queue copy"), error))?;
+    }
+    Ok(duplicate)
+}
+
 /// Runs synchronously; a worker thread may call this without prior COM initialization.
+/// Returns the created file only for a single same-folder copy from the clipboard.
 /// Sources and cut clipboard state must only be discarded by the caller after success.
-pub fn transfer(owner: HWND, sources: &[PathBuf], destination: &Path, cut: bool) -> io::Result<()> {
+pub fn transfer(
+    owner: HWND,
+    sources: &[PathBuf],
+    destination: &Path,
+    kind: Transfer,
+) -> io::Result<Option<PathBuf>> {
     if sources.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let _apartment = OleApartment::initialize()?;
     let operation: IFileOperation =
@@ -663,6 +861,7 @@ pub fn transfer(owner: HWND, sources: &[PathBuf], destination: &Path, cut: bool)
                 )
             },
         )?;
+    let duplicate;
     unsafe {
         operation
             .SetOwnerWindow(NativeHwnd(owner))
@@ -686,21 +885,21 @@ pub fn transfer(owner: HWND, sources: &[PathBuf], destination: &Path, cut: bool)
                     error,
                 )
             })?;
-        let queued = if cut {
-            operation.MoveItems(&items, &target)
+        duplicate = if kind == Transfer::Move {
+            operation
+                .MoveItems(&items, &target)
+                .map_err(|error| native_error(tr!("移動を登録", "Queue move"), error))?;
+            None
         } else {
-            operation.CopyItems(&items, &target)
+            queue_copies(
+                &operation,
+                &items,
+                &target,
+                sources,
+                destination,
+                kind == Transfer::Copy,
+            )?
         };
-        queued.map_err(|error| {
-            native_error(
-                if cut {
-                    tr!("移動を登録", "Queue move")
-                } else {
-                    tr!("コピーを登録", "Queue copy")
-                },
-                error,
-            )
-        })?;
         let performed = operation.PerformOperations();
         let aborted = operation.GetAnyOperationsAborted().map_err(|error| {
             native_error(
@@ -722,7 +921,7 @@ pub fn transfer(owner: HWND, sources: &[PathBuf], destination: &Path, cut: bool)
         }
         performed.map_err(|error| {
             native_error(
-                if cut {
+                if kind == Transfer::Move {
                     tr!("ファイルを移動", "Move files")
                 } else {
                     tr!("ファイルをコピー", "Copy files")
@@ -731,7 +930,10 @@ pub fn transfer(owner: HWND, sources: &[PathBuf], destination: &Path, cut: bool)
             )
         })?;
     }
-    Ok(())
+    // Keep the tab's spelling of the destination, even if the Shell normalized it.
+    Ok(duplicate
+        .as_ref()
+        .and_then(|sink| Some(destination.join(sink.created.get()?.file_name()?))))
 }
 
 #[implement(IDropSource)]
@@ -875,4 +1077,89 @@ pub fn thumbnail(path: &Path, size: u32) -> io::Result<usize> {
         )));
     }
     Ok(handle.0 as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rfm-copy-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shell_reports_the_created_duplicate_without_replacing_a_collision() {
+        let temp = Temp::new();
+        let source = temp.0.join("資料.txt");
+        let existing = temp.0.join("資料(1).txt");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&existing, b"existing").unwrap();
+
+        let _apartment = OleApartment::initialize().unwrap();
+        let operation: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        // Keep the test independent of the desktop UI and Explorer's undo history.
+        unsafe { operation.SetOperationFlags(windows::Win32::UI::Shell::FOF_NO_UI) }.unwrap();
+        let paths = std::slice::from_ref(&source);
+        let items = item_array(paths).unwrap();
+        let target = unsafe { items.GetItemAt(0).unwrap().GetParent() }.unwrap();
+        let sink = queue_copies(&operation, &items, &target, paths, &temp.0, true)
+            .unwrap()
+            .unwrap();
+        unsafe { operation.PerformOperations() }.unwrap();
+        let created = sink.created.get().unwrap();
+        assert_eq!(created.file_name().unwrap(), "資料(2).txt");
+        assert_eq!(std::fs::read(created).unwrap(), b"source");
+        assert_eq!(std::fs::read(existing).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn numbered_copy_names_preserve_extensions_and_skip_collisions() {
+        let temp = Temp::new();
+        for name in [
+            "資料.txt",
+            "資料(1).txt",
+            "README",
+            ".env",
+            "archive.tar.gz",
+        ] {
+            std::fs::write(temp.0.join(name), b"source").unwrap();
+        }
+        std::fs::create_dir(temp.0.join("資料(2).txt")).unwrap();
+        std::fs::create_dir(temp.0.join("folder.with.dots")).unwrap();
+        let mut reserved = vec!["資料(3).TXT".encode_utf16().chain(Some(0)).collect()];
+        for (source, expected) in [
+            ("資料.txt", "資料(4).txt"),
+            ("資料.txt", "資料(5).txt"),
+            ("README", "README(1)"),
+            (".env", ".env(1)"),
+            ("archive.tar.gz", "archive.tar(1).gz"),
+            ("folder.with.dots", "folder.with.dots(1)"),
+        ] {
+            let source = temp.0.join(source);
+            let name =
+                numbered_copy_name(&source, &temp.0, source.is_dir(), &mut reserved).unwrap();
+            assert_eq!(OsString::from_wide(&name[..name.len() - 1]), expected);
+        }
+    }
 }

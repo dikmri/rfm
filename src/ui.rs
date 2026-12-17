@@ -32,6 +32,19 @@ use windows_sys::Win32::{
 };
 
 const APP_ICON_ID: usize = 1;
+const FOLDER_ONLY_COMMANDS: &[usize] = &[
+    ID_UP,
+    ID_CUT,
+    ID_PASTE,
+    ID_RENAME,
+    ID_DELETE,
+    ID_PERMANENT_DELETE,
+    ID_FOLDER,
+    ID_UNPIN,
+    ID_VIEW_LIST,
+    ID_VIEW_SMALL,
+    ID_VIEW_ICONS,
+];
 const READY: u32 = WM_APP + 1;
 const ID_BACK: usize = 101;
 const ID_FORWARD: usize = 102;
@@ -104,6 +117,48 @@ struct Row {
     icon: i32,
     overlay: u32,
     shortcut: bool,
+    drive: Option<Box<DriveSpace>>,
+}
+
+struct DriveSpace {
+    available: Option<u64>,
+    total: u64,
+    free_text: Vec<u16>,
+    total_text: Vec<u16>,
+}
+
+impl DriveSpace {
+    fn query(path: &Path) -> Self {
+        let (mut free, mut total) = (0, 0);
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide(path).as_ptr(),
+                &mut free,
+                &mut total,
+                null_mut(),
+            )
+        };
+        Self::from_bytes((ok != 0).then_some((free, total)))
+    }
+
+    fn from_bytes(space: Option<(u64, u64)>) -> Self {
+        Self {
+            available: space.map(|(free, _)| free),
+            total: space.map_or(0, |(_, total)| total),
+            free_text: space.map_or_else(|| wide("—"), |(free, _)| wide(size_text(free))),
+            total_text: space.map_or_else(|| wide("—"), |(_, total)| wide(size_text(total))),
+        }
+    }
+}
+
+struct PcItem {
+    place: Place,
+    drive: Option<Box<DriveSpace>>,
+}
+
+enum Listing {
+    Files(Vec<ListedEntry>, usize),
+    Pc(Vec<PcItem>),
 }
 
 impl Row {
@@ -132,6 +187,7 @@ struct Display {
     item_checks: bool,
     tab_id: u64,
     rename_allowed: bool,
+    pc: bool,
 }
 
 struct SidebarDisplay {
@@ -172,6 +228,7 @@ struct Tab {
     view: Rc<Vec<usize>>,
     filter: String,
     selected: Vec<PathBuf>,
+    pending_duplicate: Option<PathBuf>,
     scroll: i32,
     sort: usize,
     descending: bool,
@@ -200,6 +257,7 @@ impl Tab {
             view: Rc::new(Vec::new()),
             filter: String::new(),
             selected: Vec::new(),
+            pending_duplicate: None,
             scroll: 0,
             sort: 0,
             descending: false,
@@ -218,7 +276,40 @@ impl Tab {
         }
     }
 
+    fn is_pc(&self) -> bool {
+        self.path.as_os_str() == crate::PC_LOCATION
+    }
+
+    fn display_path(&self) -> &Path {
+        if self.is_pc() {
+            Path::new("PC")
+        } else {
+            &self.path
+        }
+    }
+
+    fn select_duplicate(&mut self) -> bool {
+        let Some(path) = self.pending_duplicate.take() else {
+            return false;
+        };
+        // Never fall back to the previous selection if the copy disappeared,
+        // was filtered out or was replaced by a directory before the refresh.
+        if self.error.is_some()
+            || path.parent() != Some(&self.path)
+            || !self.view.iter().any(|&row| {
+                let entry = &self.rows[row].entry;
+                !entry.is_dir && entry.path == path
+            })
+        {
+            return false;
+        }
+        self.selected.clear();
+        self.selected.push(path);
+        true
+    }
+
     fn remember_visit(&mut self) {
+        self.pending_duplicate = None;
         let visit = &mut self.history[self.history_at];
         visit.selected = std::mem::take(&mut self.selected);
         visit.scroll = self.scroll;
@@ -274,10 +365,16 @@ impl Tab {
         order.sort_unstable_by(|&a, &b| {
             let a = &self.rows[a];
             let b = &self.rows[b];
-            b.entry.is_dir.cmp(&a.entry.is_dir).then_with(|| {
+            let group = |row: &Row| (!row.entry.is_dir, row.drive.is_some());
+            group(a).cmp(&group(b)).then_with(|| {
                 let order = match self.sort {
                     1 => a.entry.size.cmp(&b.entry.size),
                     2 => a.kind.cmp(&b.kind),
+                    3 if a.drive.is_some() => a
+                        .drive
+                        .as_ref()
+                        .and_then(|d| d.available)
+                        .cmp(&b.drive.as_ref().and_then(|d| d.available)),
                     3 => a.entry.modified.cmp(&b.entry.modified),
                     _ => unsafe { StrCmpLogicalW(a.name.as_ptr(), b.name.as_ptr()) }.cmp(&0),
                 }
@@ -340,12 +437,11 @@ enum Completion {
     Listing {
         id: u64,
         request: u64,
-        result: io::Result<(Vec<ListedEntry>, usize)>,
+        result: io::Result<Listing>,
     },
     Operation {
-        result: io::Result<()>,
+        result: io::Result<OperationEffect>,
         clipboard_sequence: Option<u32>,
-        renamed: Option<(u64, PathBuf, PathBuf)>,
     },
     QuickAccess {
         generation: u64,
@@ -372,9 +468,14 @@ enum Completion {
     },
 }
 
+enum OperationEffect {
+    Refresh,
+    Duplicated(u64, PathBuf),
+    Renamed(u64, PathBuf, PathBuf),
+}
+
 enum Operation {
-    Copy(Vec<PathBuf>, PathBuf),
-    Move(Vec<PathBuf>, PathBuf),
+    Transfer(Vec<PathBuf>, PathBuf, actions::Transfer),
     Rename {
         tab_id: u64,
         path: PathBuf,
@@ -594,11 +695,9 @@ fn drive_label(path: &Path) -> String {
     tr_format!("ドライブ ({})", "Drive ({})", drive.trim_end_matches('\\'))
 }
 
-// This snapshot is refreshed at startup/F5, not whenever a Quick Access icon
-// arrives. All shell and volume lookups run off the window thread.
-fn pc_places() -> Vec<Place> {
-    let mut places = Vec::with_capacity(32);
-    let folder_image = shell::icon_index(Path::new("folder"), true);
+fn personal_folders(resolve_icons: bool) -> Vec<Place> {
+    let mut places = Vec::with_capacity(6);
+    let fallback = (!resolve_icons).then(|| shell::icon_index(Path::new("folder"), true));
     for (label, glyph, id) in [
         (tr!("デスクトップ", "Desktop"), 0xE7F4, &FOLDERID_Desktop),
         (
@@ -619,22 +718,77 @@ fn pc_places() -> Vec<Place> {
             places.push(Place {
                 label: wide(label),
                 glyph,
-                image: Cell::new(Some(folder_image)),
+                image: Cell::new(Some(
+                    fallback.unwrap_or_else(|| shell::folder_icon_index(&path)),
+                )),
                 path: Some(path),
                 quick: false,
             });
         }
     }
+    places
+}
+
+fn drive_place(path: PathBuf) -> Place {
+    Place {
+        label: wide(drive_label(&path)),
+        glyph: 0,
+        image: Cell::new(drive_icon(&path)),
+        path: Some(path),
+        quick: false,
+    }
+}
+
+// The sidebar does not need to probe free space, especially on network drives.
+fn pc_places() -> Vec<Place> {
+    let mut places = personal_folders(false);
+    places.extend(fs::drives().into_iter().map(drive_place));
+    places
+}
+
+fn list_pc(cancel: &AtomicBool) -> io::Result<Listing> {
+    let _apartment = quick_access::Apartment::sta()?;
+    let mut items: Vec<_> = personal_folders(true)
+        .into_iter()
+        .map(|place| PcItem { place, drive: None })
+        .collect();
     for path in fs::drives() {
-        places.push(Place {
-            label: wide(drive_label(&path)),
-            glyph: 0,
-            image: Cell::new(drive_icon(&path)),
-            path: Some(path),
-            quick: false,
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        items.push(PcItem {
+            drive: Some(Box::new(DriveSpace::query(&path))),
+            place: drive_place(path),
         });
     }
-    places
+    Ok(Listing::Pc(items))
+}
+
+fn pc_row(PcItem { place, drive }: PcItem) -> Row {
+    let path = place.path.expect("PC items have filesystem paths");
+    let name = OsString::from_wide(&place.label[..place.label.len() - 1]);
+    let kind = if drive.is_some() {
+        tr!("デバイスとドライブ", "Devices and drives")
+    } else {
+        tr!("個人フォルダー", "Personal folders")
+    };
+    Row {
+        search: name.to_string_lossy().to_lowercase(),
+        name: place.label,
+        kind: Rc::new(wide(kind)),
+        icon: place.image.get().unwrap_or(0),
+        entry: fs::Entry {
+            name,
+            path,
+            is_dir: true,
+            size: drive.as_ref().map_or(0, |d| d.total),
+            modified: None,
+            hidden: false,
+        },
+        overlay: 0,
+        shortcut: false,
+        drive,
+    }
 }
 
 fn size_text(bytes: u64) -> String {
@@ -906,8 +1060,8 @@ impl App {
             for (i, (label, width)) in [
                 (tr!("名前", "Name"), 260),
                 (tr!("更新日時", "Date modified"), 160),
-                (tr!("種類", "Type"), 120),
-                (tr!("サイズ", "Size"), 84),
+                (tr!("種類", "Type"), 156),
+                (tr!("サイズ", "Size"), 116),
             ]
             .iter()
             .enumerate()
@@ -1225,8 +1379,8 @@ impl App {
         }
         shortcuts.push(Place {
             label: wide("PC"),
-            glyph: 0,
-            path: None,
+            glyph: 0xE7F8,
+            path: Some(PathBuf::from(crate::PC_LOCATION)),
             image: Cell::new(None),
             quick: false,
         });
@@ -1406,6 +1560,10 @@ impl App {
     }
 
     fn arm_watcher(&mut self, index: usize) {
+        if self.tabs[index].is_pc() {
+            self.tabs[index].watch_error = None;
+            return;
+        }
         let result = directory_events::Watcher::new(self.hwnd, &self.tabs[index].path);
         let tab = &mut self.tabs[index];
         match result {
@@ -1501,6 +1659,7 @@ impl App {
             .shortcuts
             .get(index)
             .and_then(|place| place.path.clone());
+        let folder = path.as_ref().is_some_and(|path| path.is_absolute());
         let removable = self.shortcuts.get(index).is_some_and(|place| place.quick)
             && path.as_ref().is_some_and(|path| {
                 self.pins
@@ -1520,12 +1679,12 @@ impl App {
                 (
                     ID_OPEN_TERMINAL,
                     tr!("ターミナルで開く", "Open in terminal"),
-                    path.is_some(),
+                    folder,
                 ),
                 (
                     ID_PIN,
                     tr!("クイックアクセスに追加", "Pin to Quick access"),
-                    path.is_some(),
+                    folder,
                 ),
                 (
                     ID_UNPIN,
@@ -1585,7 +1744,14 @@ impl App {
             let menu = CreatePopupMenu();
             let sort_items = [
                 (ID_SORT_NAME, tr!("名前", "Name")),
-                (ID_SORT_DATE, tr!("更新日時", "Date modified")),
+                (
+                    ID_SORT_DATE,
+                    if self.current().is_pc() {
+                        tr!("空き領域", "Free space")
+                    } else {
+                        tr!("更新日時", "Date modified")
+                    },
+                ),
                 (ID_SORT_TYPE, tr!("種類", "Type")),
                 (ID_SORT_SIZE, tr!("サイズ", "Size")),
                 (0, ""),
@@ -1884,6 +2050,7 @@ impl App {
             let folder = match entry {
                 Some(entry) if entry.is_dir => entry.path.as_path(),
                 Some(entry) => entry.path.parent().unwrap_or(&tab.path),
+                None if tab.is_pc() => return,
                 None => &tab.path,
             };
             self.open_terminal(folder);
@@ -1984,21 +2151,24 @@ impl App {
         let labels: Vec<_> = self
             .tabs
             .iter()
-            .map(|tab| wide(tab.path.file_name().unwrap_or(tab.path.as_os_str())))
+            .map(|tab| {
+                let path = tab.display_path();
+                wide(path.file_name().unwrap_or(path.as_os_str()))
+            })
             .collect();
         chrome::set_tabs(self.tabs_hwnd, &labels, self.active);
     }
 
     fn show_current(&self) {
         let tab = self.current();
-        breadcrumb::set_path(self.address_bar, &tab.path);
+        let path = tab.display_path();
+        breadcrumb::set_path(self.address_bar, path);
         if text(self.search) != tab.filter {
             set_text(self.search, &tab.filter);
         }
-        let name = tab
-            .path
+        let name = path
             .file_name()
-            .unwrap_or(tab.path.as_os_str())
+            .unwrap_or(path.as_os_str())
             .to_string_lossy();
         unsafe {
             SendMessageW(
@@ -2058,21 +2228,73 @@ impl App {
         }
     }
 
+    fn location_columns(&self, pc: bool) {
+        let (date, size, sort_date) = if pc {
+            (
+                tr!("空き領域", "Free space"),
+                tr!("合計サイズ", "Total size"),
+                tr!("空き領域で並べ替え", "Sort by free space"),
+            )
+        } else {
+            (
+                tr!("更新日時", "Date modified"),
+                tr!("サイズ", "Size"),
+                tr!("更新日時で並べ替え", "Sort by date modified"),
+            )
+        };
+        unsafe {
+            for (index, title) in [(1, date), (3, size)] {
+                let mut title = wide(title);
+                let column = LVCOLUMNW {
+                    mask: LVCF_TEXT,
+                    pszText: title.as_mut_ptr(),
+                    ..zeroed()
+                };
+                SendMessageW(
+                    self.list,
+                    LVM_SETCOLUMNW,
+                    index,
+                    &column as *const _ as isize,
+                );
+            }
+            let menu = GetMenu(self.hwnd);
+            let mut title = wide(sort_date);
+            let item = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING,
+                dwTypeData: title.as_mut_ptr(),
+                ..zeroed()
+            };
+            SetMenuItemInfoW(menu, ID_SORT_DATE as u32, 0, &item);
+            for &id in FOLDER_ONLY_COMMANDS {
+                EnableMenuItem(menu, id as u32, if pc { MF_GRAYED } else { MF_ENABLED });
+            }
+        }
+    }
+
     fn render_list(&self) {
         let tab = self.current();
-        DISPLAY.with(|display| {
+        let pc = tab.is_pc();
+        let changed = DISPLAY.with(|display| {
+            let changed = display.borrow().as_ref().is_some_and(|old| old.pc) != pc;
             *display.borrow_mut() = Some(Display {
                 rows: tab.rows.clone(),
                 view: tab.view.clone(),
                 show_extensions: self.show_extensions,
                 item_checks: self.item_checks,
                 tab_id: tab.id,
-                rename_allowed: !self.busy && !tab.loading,
-            })
+                rename_allowed: !self.busy && !tab.loading && !pc,
+                pc,
+            });
+            changed
         });
+        if changed {
+            self.location_columns(pc);
+        }
+        let view_mode = if pc { LV_VIEW_DETAILS } else { tab.view_mode };
         unsafe {
-            SendMessageW(self.list, LVM_SETVIEW, tab.view_mode as usize, 0);
-            let view_command = match tab.view_mode {
+            SendMessageW(self.list, LVM_SETVIEW, view_mode as usize, 0);
+            let view_command = match view_mode {
                 LV_VIEW_ICON => ID_VIEW_ICONS,
                 LV_VIEW_SMALLICON => ID_VIEW_SMALL,
                 LV_VIEW_LIST => ID_VIEW_LIST,
@@ -2115,7 +2337,7 @@ impl App {
             if !tab.view.is_empty() {
                 let top = tab.scroll.max(0).min(tab.view.len() as i32 - 1) as usize;
                 SendMessageW(self.list, LVM_ENSUREVISIBLE, top, 0);
-                if tab.view_mode == LV_VIEW_DETAILS {
+                if view_mode == LV_VIEW_DETAILS {
                     let mut rect = RECT {
                         left: LVIR_BOUNDS as i32,
                         ..zeroed()
@@ -2146,7 +2368,7 @@ impl App {
                 self.buttons[1],
                 (tab.history_at + 1 < tab.history.len()) as i32,
             );
-            EnableWindow(self.buttons[2], tab.path.parent().is_some() as i32);
+            EnableWindow(self.buttons[2], (!pc && tab.path.parent().is_some()) as i32);
         }
         self.sort_indicator();
         self.update_status();
@@ -2195,8 +2417,13 @@ impl App {
     fn navigate(&mut self, path: PathBuf) {
         self.cancel_rename();
         self.save_selection();
-        let path = if path.is_absolute() {
+        let path = if path.is_absolute() || path.as_os_str() == crate::PC_LOCATION {
             path
+        } else if self.current().is_pc() {
+            if path == Path::new("PC") {
+                return;
+            }
+            home().join(path)
         } else {
             self.current().path.join(path)
         };
@@ -2223,7 +2450,11 @@ impl App {
             let end = (tab.history_at + 11).min(tab.history.len());
             let start = end.saturating_sub(20);
             for (offset, visit) in tab.history[start..end].iter().enumerate().rev() {
-                let label = visit.path.to_string_lossy().replace('&', "&&");
+                let label = if visit.path.as_os_str() == crate::PC_LOCATION {
+                    "PC".to_owned()
+                } else {
+                    visit.path.to_string_lossy().replace('&', "&&")
+                };
                 AppendMenuW(
                     menu,
                     MF_STRING
@@ -2299,35 +2530,41 @@ impl App {
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         std::thread::spawn(move || {
-            let result = if recursive {
-                directory_events::search(&path, &query, hidden, &cancel)
-                    .map(|result| (result.entries, result.skipped))
-            } else {
-                fs::list_dir(&path, hidden).map(|entries| (entries, 0))
-            };
-            let result = result.and_then(|(entries, skipped)| {
-                let _apartment = if entries
-                    .iter()
-                    .any(|entry| !entry.is_dir && shell::is_shortcut_extension(&entry.path))
-                {
-                    Some(quick_access::Apartment::sta()?)
+            let list = || {
+                if path.as_os_str() == crate::PC_LOCATION {
+                    return list_pc(&cancel);
+                }
+                let result = if recursive {
+                    directory_events::search(&path, &query, hidden, &cancel)
+                        .map(|result| (result.entries, result.skipped))
                 } else {
-                    None
+                    fs::list_dir(&path, hidden).map(|entries| (entries, 0))
                 };
-                let entries = entries
-                    .into_iter()
-                    .take_while(|_| !cancel.load(Ordering::Relaxed))
-                    .map(|entry| {
-                        let shortcut = if entry.is_dir {
-                            None
-                        } else {
-                            shell::shortcut_info(&entry.path)
-                        };
-                        ListedEntry { entry, shortcut }
-                    })
-                    .collect();
-                Ok((entries, skipped))
-            });
+                result.and_then(|(entries, skipped)| {
+                    let _apartment = if entries
+                        .iter()
+                        .any(|entry| !entry.is_dir && shell::is_shortcut_extension(&entry.path))
+                    {
+                        Some(quick_access::Apartment::sta()?)
+                    } else {
+                        None
+                    };
+                    let entries = entries
+                        .into_iter()
+                        .take_while(|_| !cancel.load(Ordering::Relaxed))
+                        .map(|entry| {
+                            let shortcut = if entry.is_dir {
+                                None
+                            } else {
+                                shell::shortcut_info(&entry.path)
+                            };
+                            ListedEntry { entry, shortcut }
+                        })
+                        .collect();
+                    Ok(Listing::Files(entries, skipped))
+                })
+            };
+            let result = list();
             if tx
                 .send(Completion::Listing {
                     id,
@@ -2401,7 +2638,13 @@ impl App {
                     }
                     self.tabs[index].loading = false;
                     match result {
-                        Ok((entries, skipped)) => {
+                        Ok(Listing::Pc(places)) => {
+                            self.tabs[index].skipped = 0;
+                            self.tabs[index].rows =
+                                Rc::new(places.into_iter().map(pc_row).collect());
+                            self.tabs[index].sort_entries();
+                        }
+                        Ok(Listing::Files(entries, skipped)) => {
                             self.tabs[index].skipped = skipped;
                             let rows = entries
                                 .into_iter()
@@ -2457,6 +2700,7 @@ impl App {
                                         icon,
                                         overlay,
                                         shortcut: is_shortcut,
+                                        drive: None,
                                     }
                                 })
                                 .collect();
@@ -2467,8 +2711,17 @@ impl App {
                             self.tabs[index].error = Some(err.to_string());
                         }
                     }
+                    // Consume the request only after a non-stale listing has
+                    // published the sorted, filtered rows of the original tab.
+                    let duplicate = self.tabs[index].select_duplicate();
                     if index == self.active {
                         self.show_current();
+                        if duplicate {
+                            let focus = unsafe { GetFocus() };
+                            if focus != self.address && focus != self.search {
+                                self.begin_rename();
+                            }
+                        }
                     }
                     if self.tabs[index].dirty {
                         self.refresh_dirty();
@@ -2477,31 +2730,9 @@ impl App {
                 Completion::Operation {
                     result,
                     clipboard_sequence,
-                    renamed,
                 } => {
                     self.busy = false;
-                    if result.is_ok()
-                        && let Some((id, from, to)) = renamed
-                        && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
-                    {
-                        if index == self.active
-                            && self.current().path == from.parent().unwrap_or(Path::new(""))
-                        {
-                            self.save_selection();
-                        }
-                        for path in &mut self.tabs[index].selected {
-                            if path == &from {
-                                *path = to.clone();
-                            }
-                        }
-                        for visit in &mut self.tabs[index].history {
-                            for path in &mut visit.selected {
-                                if path == &from {
-                                    *path = to.clone();
-                                }
-                            }
-                        }
-                    }
+                    let result = result.map(|effect| self.apply_operation(effect));
                     if result.is_ok()
                         && clipboard_sequence.is_some_and(|sequence| unsafe {
                             windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
@@ -2537,14 +2768,11 @@ impl App {
                                 ),
                             );
                         } else {
-                            self.operate(
-                                Operation::Rename {
-                                    tab_id: target.tab_id,
-                                    path: target.path,
-                                    name,
-                                },
-                                false,
-                            );
+                            self.operate(Operation::Rename {
+                                tab_id: target.tab_id,
+                                path: target.path,
+                                name,
+                            });
                         }
                     }
                     self.refresh_dirty();
@@ -2687,7 +2915,7 @@ impl App {
         let tab = self.current();
         DISPLAY.with(|display| {
             if let Some(display) = display.borrow_mut().as_mut() {
-                display.rename_allowed = !self.busy && !tab.loading;
+                display.rename_allowed = !self.busy && !tab.loading && !tab.is_pc();
             }
         });
         let mut status = if self.busy {
@@ -2738,6 +2966,11 @@ impl App {
             };
             if count == 0 {
                 total
+            } else if tab.is_pc() {
+                tr_format!(
+                    "{total}    |    {count} 個を選択",
+                    "{total}    |    {count} selected"
+                )
             } else {
                 tr_format!(
                     "{total}    |    {count} 個を選択    {}",
@@ -2779,12 +3012,14 @@ impl App {
         }
         unsafe {
             let selected = SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0);
-            for index in [5, 6, 9] {
-                EnableWindow(self.buttons[index], (selected > 0 && !self.busy) as i32);
+            let writable = !self.busy && !tab.is_pc();
+            EnableWindow(self.buttons[6], (selected > 0 && !self.busy) as i32);
+            for index in [5, 9] {
+                EnableWindow(self.buttons[index], (selected > 0 && writable) as i32);
             }
-            EnableWindow(self.buttons[8], (selected == 1 && !self.busy) as i32);
+            EnableWindow(self.buttons[8], (selected == 1 && writable) as i32);
             for index in [4, 7] {
-                EnableWindow(self.buttons[index], (!self.busy) as i32);
+                EnableWindow(self.buttons[index], writable as i32);
             }
         }
     }
@@ -2810,43 +3045,85 @@ impl App {
         }
     }
 
-    fn operate(&mut self, operation: Operation, clear_clipboard: bool) {
+    fn apply_operation(&mut self, effect: OperationEffect) {
+        match effect {
+            OperationEffect::Refresh => {}
+            OperationEffect::Duplicated(id, path) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                    && path.parent() == Some(&tab.path)
+                {
+                    tab.pending_duplicate = Some(path);
+                }
+            }
+            OperationEffect::Renamed(id, from, to) => {
+                let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+                    return;
+                };
+                if index == self.active && from.parent() == Some(&self.current().path) {
+                    self.save_selection();
+                }
+                let tab = &mut self.tabs[index];
+                for path in tab
+                    .selected
+                    .iter_mut()
+                    .chain(tab.history.iter_mut().flat_map(|visit| &mut visit.selected))
+                {
+                    if path == &from {
+                        path.clone_from(&to);
+                    }
+                }
+            }
+        }
+    }
+
+    fn transfer(&mut self, paths: Vec<PathBuf>, kind: actions::Transfer) {
+        self.operate(Operation::Transfer(
+            paths,
+            self.current().path.clone(),
+            kind,
+        ));
+    }
+
+    fn operate(&mut self, operation: Operation) {
         if self.busy {
             return;
         }
         self.save_selection();
+        self.current_mut().pending_duplicate = None;
         self.busy = true;
         self.update_status();
-        let clipboard_sequence = clear_clipboard.then(|| unsafe {
-            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
-        });
+        let clipboard_sequence = matches!(
+            operation,
+            Operation::Transfer(_, _, actions::Transfer::Move)
+        )
+        .then(|| unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() });
+        let tab_id = self.current().id;
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         std::thread::spawn(move || {
-            let mut renamed = None;
             let result = match operation {
-                Operation::Copy(paths, destination) => {
-                    actions::transfer(hwnd as HWND, &paths, &destination, false)
+                Operation::Transfer(paths, destination, kind) => {
+                    actions::transfer(hwnd as HWND, &paths, &destination, kind).map(|duplicate| {
+                        duplicate.map_or(OperationEffect::Refresh, |path| {
+                            OperationEffect::Duplicated(tab_id, path)
+                        })
+                    })
                 }
-                Operation::Move(paths, destination) => {
-                    actions::transfer(hwnd as HWND, &paths, &destination, true)
+                Operation::Rename { tab_id, path, name } => fs::rename(&path, &name).map(|()| {
+                    let to = path.with_file_name(name);
+                    OperationEffect::Renamed(tab_id, path, to)
+                }),
+                Operation::Folder(path, name) => {
+                    fs::create_folder(&path, &name).map(|()| OperationEffect::Refresh)
                 }
-                Operation::Rename { tab_id, path, name } => {
-                    let result = fs::rename(&path, &name);
-                    if result.is_ok() {
-                        let to = path.with_file_name(&name);
-                        renamed = Some((tab_id, path, to));
-                    }
-                    result
+                Operation::Delete(paths) => {
+                    fs::delete_permanently(&paths).map(|()| OperationEffect::Refresh)
                 }
-                Operation::Folder(path, name) => fs::create_folder(&path, &name),
-                Operation::Delete(paths) => fs::delete_permanently(&paths),
             };
             if tx
                 .send(Completion::Operation {
                     result,
                     clipboard_sequence,
-                    renamed,
                 })
                 .is_ok()
             {
@@ -2871,8 +3148,9 @@ impl App {
         {
             return;
         }
+        let pc = self.current().is_pc();
         for path in paths {
-            if path.is_dir() {
+            if pc || path.is_dir() {
                 if new_tab {
                     self.add_tab(path);
                 } else {
@@ -3022,10 +3300,13 @@ impl App {
             return;
         }
         match id {
+            _ if self.current().is_pc() && FOLDER_ONLY_COMMANDS.contains(&id) => return,
             ID_CHECK_UPDATES => self.check_updates(true),
             ID_SETTINGS => {
                 self.cancel_rename();
-                if let Err(err) = preferences::show(self.hwnd, self.font, &self.current().path) {
+                let fallback = self.current().is_pc().then(home);
+                let folder = fallback.as_deref().unwrap_or(&self.current().path);
+                if let Err(err) = preferences::show(self.hwnd, self.font, folder) {
                     error(self.hwnd, err);
                 } else {
                     match settings::load() {
@@ -3074,14 +3355,13 @@ impl App {
             }
             ID_PASTE if !self.busy => match shell::get_clipboard(self.hwnd) {
                 Ok((paths, cut)) if !paths.is_empty() => {
-                    let destination = self.current().path.clone();
-                    self.operate(
+                    self.transfer(
+                        paths,
                         if cut {
-                            Operation::Move(paths, destination)
+                            actions::Transfer::Move
                         } else {
-                            Operation::Copy(paths, destination)
+                            actions::Transfer::Copy
                         },
-                        cut,
                     );
                 }
                 Ok(_) => {}
@@ -3096,7 +3376,7 @@ impl App {
                     tr!("新しいフォルダー", "New folder"),
                     self.font,
                 ) {
-                    self.operate(Operation::Folder(self.current().path.clone(), name), false);
+                    self.operate(Operation::Folder(self.current().path.clone(), name));
                 }
             }
             ID_DELETE | ID_PERMANENT_DELETE if !self.busy => {
@@ -3113,7 +3393,7 @@ impl App {
                             paths.len()
                         ),
                     ) {
-                        self.operate(Operation::Delete(paths), false);
+                        self.operate(Operation::Delete(paths));
                     }
                 } else {
                     // SHFileOperation displays its own native confirmation and progress.
@@ -3131,6 +3411,9 @@ impl App {
             }
             ID_PROPERTIES => {
                 let paths = self.selected_paths();
+                if paths.is_empty() && self.current().is_pc() {
+                    return;
+                }
                 let path = paths.first().unwrap_or(&self.current().path);
                 if let Err(err) = shell::properties(self.hwnd, path) {
                     error(self.hwnd, err);
@@ -3188,6 +3471,9 @@ impl App {
                     .filter(|path| path.is_dir())
                     .collect();
                 if paths.is_empty() {
+                    if self.current().is_pc() {
+                        return;
+                    }
                     paths.push(self.current().path.clone());
                 }
                 self.pin_paths(paths);
@@ -3390,7 +3676,7 @@ impl App {
         }
         if key == VK_RETURN && focus == self.search {
             let query = text(self.search);
-            if !query.trim().is_empty() {
+            if !self.current().is_pc() && !query.trim().is_empty() {
                 self.save_selection();
                 let tab = self.current_mut();
                 tab.filter = query;
@@ -3471,6 +3757,40 @@ impl App {
 
     fn context_menu(&mut self, x: i32, y: i32) {
         let selected = self.selected_paths();
+        if self.current().is_pc() {
+            unsafe {
+                let menu = CreatePopupMenu();
+                if !selected.is_empty() {
+                    for (id, label) in [
+                        (ID_OPEN, tr!("開く", "Open")),
+                        (ID_OPEN_TAB, tr!("新しいタブで開く", "Open in new tab")),
+                        (
+                            ID_OPEN_TERMINAL,
+                            tr!("ターミナルで開く", "Open in terminal"),
+                        ),
+                        (ID_COPY_PATH, tr!("パスをコピー", "Copy path")),
+                        (ID_PROPERTIES, tr!("プロパティ", "Properties")),
+                    ] {
+                        AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
+                    }
+                }
+                AppendMenuW(menu, MF_STRING, ID_REFRESH, tr_w!("更新", "Refresh"));
+                let id = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    x,
+                    y,
+                    0,
+                    self.hwnd,
+                    null(),
+                );
+                DestroyMenu(menu);
+                if id != 0 {
+                    self.command(id as usize);
+                }
+            }
+            return;
+        }
         match actions::context_menu(self.hwnd, &self.current().path, &selected, POINT { x, y }) {
             Ok(actions::MenuAction::Canceled) => return,
             Ok(actions::MenuAction::Open) => {
@@ -3483,6 +3803,10 @@ impl App {
             }
             Ok(actions::MenuAction::Rename) => {
                 self.command(ID_RENAME);
+                return;
+            }
+            Ok(actions::MenuAction::Paste(paths)) => {
+                self.transfer(paths, actions::Transfer::Copy);
                 return;
             }
             Ok(actions::MenuAction::OpenInTab) => {
@@ -3525,7 +3849,7 @@ impl App {
                 paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
             }
             DragFinish(drop);
-            if self.busy || paths.is_empty() {
+            if self.busy || self.current().is_pc() || paths.is_empty() {
                 return;
             }
             if confirm(
@@ -3537,7 +3861,7 @@ impl App {
                     self.current().path.display()
                 ),
             ) {
-                self.operate(Operation::Copy(paths, self.current().path.clone()), false);
+                self.transfer(paths, actions::Transfer::Drop);
             }
         }
     }
@@ -3688,7 +4012,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     chrome::draw_sidebar(
                         item,
                         &place.label,
-                        if display.icon_theme == settings::IconTheme::Windows {
+                        if display.icon_theme == settings::IconTheme::Windows
+                            && place.image.get().is_some()
+                        {
                             0
                         } else {
                             place.glyph
@@ -3786,6 +4112,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     if info.item.mask & LVIF_TEXT != 0 {
                         let mut cell = CellText::new();
                         let value = match info.item.iSubItem {
+                            1 if display.pc => row
+                                .drive
+                                .as_ref()
+                                .map_or(&[0][..], |d| d.free_text.as_slice()),
+                            3 if display.pc => row
+                                .drive
+                                .as_ref()
+                                .map_or(&[0][..], |d| d.total_text.as_slice()),
                             1 => {
                                 cell.date(row.entry.modified);
                                 cell.slice()
@@ -4033,7 +4367,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     if header.hwndFrom == app.list {
                         match header.code {
                             NM_DBLCLK => app.open_selected(false),
-                            LVN_BEGINDRAG => {
+                            LVN_BEGINDRAG if !app.current().is_pc() => {
                                 let paths = app.selected_paths();
                                 if !paths.is_empty() && !app.busy {
                                     app.busy = true;
@@ -4353,7 +4687,7 @@ pub fn run() {
                 .skip(1)
                 .map(|p| {
                     let path = PathBuf::from(p);
-                    if path.is_absolute() {
+                    if path.is_absolute() || path.as_os_str() == crate::PC_LOCATION {
                         path
                     } else {
                         std::env::current_dir()
@@ -4485,24 +4819,56 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shortcut_extension_visibility_follows_shell_and_user_settings() {
-        let mut row = Row {
+    fn file_row(path: &Path) -> Row {
+        let name = path.file_name().unwrap();
+        Row {
             entry: fs::Entry {
-                name: OsString::from("folder.LNK"),
-                path: PathBuf::from(r"C:\links\folder.LNK"),
+                name: name.into(),
+                path: path.into(),
                 is_dir: false,
                 size: 0,
                 modified: None,
                 hidden: false,
             },
-            name: wide("folder.LNK"),
-            search: "folder.lnk".into(),
+            name: wide(name),
+            search: name.to_string_lossy().to_lowercase(),
             kind: Rc::new(vec![0]),
             icon: 0,
-            overlay: 1 << 8,
-            shortcut: true,
-        };
+            overlay: 0,
+            shortcut: false,
+            drive: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_edit_targets_only_the_visible_new_file_once() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        let original = tab.path.join("a.txt");
+        let copy = tab.path.join("a(2).txt");
+        tab.rows = Rc::new(vec![file_row(&original), file_row(&copy)]);
+        tab.selected.push(original.clone());
+        tab.view = Rc::new(vec![0]);
+        tab.pending_duplicate = Some(copy.clone());
+        assert!(!tab.select_duplicate());
+        assert_eq!(tab.selected, [original]);
+
+        tab.view = Rc::new(vec![1, 0]);
+        assert!(!tab.select_duplicate());
+        tab.pending_duplicate = Some(copy.clone());
+        assert!(tab.select_duplicate());
+        assert_eq!(tab.selected, [copy.clone()]);
+        assert!(!tab.select_duplicate());
+
+        tab.pending_duplicate = Some(copy);
+        tab.visit(PathBuf::from(r"C:\other"));
+        assert!(tab.travel(false));
+        assert!(!tab.select_duplicate());
+    }
+
+    #[test]
+    fn shortcut_extension_visibility_follows_shell_and_user_settings() {
+        let mut row = file_row(Path::new(r"C:\links\folder.LNK"));
+        row.shortcut = true;
         assert!(row.extension_hidden(true));
         assert!(row.extension_hidden(false));
 
@@ -4532,7 +4898,7 @@ mod tests {
         let quick = sidebar_place("クイック アクセス", None, false);
         let a = sidebar_place("A", Some(r"C:\A"), true);
         let b = sidebar_place("B", Some(r"C:\B"), true);
-        let pc = sidebar_place("PC", None, false);
+        let pc = sidebar_place("PC", Some(crate::PC_LOCATION), false);
         let pc_a = sidebar_place("A", Some(r"C:\A"), false);
         let previous = vec![
             quick.clone(),
@@ -4553,6 +4919,39 @@ mod tests {
         ];
         assert_eq!(sidebar_position(&previous, &places, 4, 1), (Some(5), 3));
         assert_eq!(sidebar_position(&previous, &places, 2, 2), (Some(2), 2));
+    }
+
+    #[test]
+    fn pc_keeps_folders_first_and_distinguishes_full_from_unavailable_drives() {
+        let drive = |path, space| {
+            pc_row(PcItem {
+                place: sidebar_place(path, Some(path), false),
+                drive: Some(Box::new(DriveSpace::from_bytes(space))),
+            })
+        };
+        let mut tab = Tab::new(1, PathBuf::from(crate::PC_LOCATION));
+        tab.rows = Rc::new(vec![
+            drive("A:\\", None),
+            drive("B:\\", Some((0, 1 << 30))),
+            pc_row(PcItem {
+                place: sidebar_place("Downloads", Some(r"C:\Downloads"), false),
+                drive: None,
+            }),
+            drive("C:\\", Some((1 << 30, 2 << 30))),
+        ]);
+        tab.sort = 3;
+        tab.descending = true;
+        tab.sort_entries();
+        assert_eq!(tab.view.as_slice(), &[2, 3, 1, 0]);
+        assert_eq!(tab.rows[0].drive.as_ref().unwrap().free_text, wide("—"));
+        let full = tab.rows[1].drive.as_ref().unwrap();
+        assert_eq!(full.free_text, wide("0 B"));
+        assert_eq!(full.total_text, wide("1.0 GiB"));
+        tab.selected.push(PathBuf::from("C:\\"));
+        tab.visit(PathBuf::from("C:\\"));
+        assert!(tab.travel(false));
+        assert_eq!(tab.display_path(), Path::new("PC"));
+        assert_eq!(tab.selected, [PathBuf::from("C:\\")]);
     }
 
     #[test]

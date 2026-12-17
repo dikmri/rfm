@@ -52,9 +52,11 @@ Command-line folders take precedence over the configured startup location. rfm d
 - Tab hover updates use buffered painting limited to changed areas to avoid text flicker and repainting unrelated tabs.
 - Details, list, small-icon, and medium-icon views; natural name sorting with folders first; optional extensions, hidden files, and selection checkboxes.
 - A compact native menu bar, clickable breadcrumbs, editable full paths, back/forward history, and a resizable navigation pane. An optional compact command bar is available from the View menu.
+- Select **PC** in the navigation pane to see personal folders such as Downloads and Documents, along with free space and total size for each drive. Unavailable capacities show as “—”. Press F5 to refresh.
 - Windows file icons, file type names, and UI fonts, with DPI-aware layout. File sizes are rounded up to KB.
 - Explorer-compatible copy/cut/paste, new folders, inline rename, Recycle Bin deletion, and confirmed permanent deletion.
-- Windows `IFileOperation` for copying and moving: Windows handles conflicts, replacement, skipping, progress, and cancellation rather than silently overwriting files.
+- Windows `IFileOperation` for copying and moving. Copies within the same folder use numbered names such as `filename(1).txt` and `filename(2).txt`, placing the number before the extension and avoiding existing items and other items in the copy batch. Folder names receive the number at the end of the full name. Windows handles other conflicts, replacement, skipping, progress, and cancellation rather than silently overwriting files.
+- Pasting a single file into its original folder starts inline rename on the copy. Press Enter to keep the numbered name, or type a different name and press Enter.
 - Native shell context menus (`IContextMenu2/3`), default-app opening, properties, and path copying. Registered extensions such as Send to, Open with, and 7-Zip remain Windows-managed.
 - Drag files out using Windows data objects; external drops are copied into the current folder after confirmation.
 - Shell change notifications refresh ordinary folder views. Directory reads and file operations run on workers, and obsolete results are discarded.
@@ -199,12 +201,11 @@ rustup toolchain install 1.88.0 --profile minimal --component rustfmt --componen
 cargo +1.88.0 fmt --all -- --check
 cargo +1.88.0 test --locked --all-targets --target x86_64-pc-windows-msvc
 cargo +1.88.0 clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
-cargo +1.88.0 build --locked --release --target x86_64-pc-windows-msvc
-.\target\x86_64-pc-windows-msvc\release\rfm.exe
+.\build-release.ps1
+.\target\release\rfm.exe
 ```
 
-`cargo build` alone updates only the debug executable, not an existing release executable. Build with the same configuration (`--release` and `--target`) as the executable you normally launch, and verify that output. Fixes tested in a debug build do not reach an existing release executable until it is rebuilt.
+Use `.\build-release.ps1` for local release builds. After a successful build it copies `target\x86_64-pc-windows-msvc\release\rfm.exe` to `target\release\rfm.exe`, replacing the executable used by the taskbar shortcut. Running `cargo build` directly skips this copy.
 
 GitHub Actions runs these checks and the release build on pushes to `main`, pull requests to `main`, and `v*` tags, using the hosted Windows runner's existing SDK. Distributed executables statically link the VC runtime. A release tag must exactly match `v` followed by the Cargo package version. The release job stages both assets in a draft GitHub Release, then publishes it as the latest release only after both uploads succeed. CI also uploads the executable and checksum as a workflow artifact. See each run's result in [Actions](https://github.com/dikmri/rfm/actions/workflows/windows.yml).
 

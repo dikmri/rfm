@@ -23,6 +23,9 @@ mod update_install;
 mod update_net;
 mod update_ui;
 
+// A shell location, never a filesystem destination.
+const PC_LOCATION: &str = "shell:MyComputerFolder";
+
 fn main() {
     if let Some(code) = update_install::run_helper_if_requested() {
         std::process::exit(code);

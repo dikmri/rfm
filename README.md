@@ -52,9 +52,11 @@ Get-Content .\rfm-windows-x86_64.exe.sha256
 - タブのホバー時は状態が変わった範囲だけをバッファ描画し、文字のちらつきと無関係なタブの再描画を抑えます。
 - 詳細 / 一覧 / 小アイコン / 中アイコン表示。名前はWindowsの自然順で比較し、フォルダーを先に表示。拡張子、隠しファイル、項目チェックボックスを切り替えられます。
 - コンパクトな標準メニューバー、クリック可能なパンくず、フルパス編集、戻る・進むの履歴、幅を変更できる左ペイン。「表示」メニューからコンパクトな操作バーも表示できます。
+- 左ペインの「PC」で、ダウンロードやドキュメントなどの個人フォルダーと、ドライブの空き領域・合計サイズを一覧表示します。容量を取得できない場合は「—」と表示します。F5で更新できます。
 - Windows標準のファイルアイコン、種別名、UIフォントと、高DPIに応じた配置。サイズは切り上げKB表示です。
 - Explorer互換のコピー・切り取り・貼り付け、新規フォルダー、一覧内の名前変更、ごみ箱への移動、確認付きの完全削除。
-- コピー・移動は`IFileOperation`を使用。同名競合、置換、スキップ、進捗、キャンセルはWindows標準処理に委ね、独自に無条件上書きしません。
+- コピー・移動は`IFileOperation`を使用。同じフォルダーへのコピーは`ファイル名(1).txt`、`ファイル名(2).txt`のように拡張子の前へ連番を付け、既存項目や同時にコピーする項目と重複しない名前で作成します。フォルダーは名前全体の末尾に連番を付けます。それ以外の同名競合、置換、スキップ、進捗、キャンセルはWindows標準処理に委ね、独自に無条件上書きしません。
+- ファイルを1つコピーして同じフォルダーに貼り付けると、複製の名前をすぐに編集できます。Enterで連番のまま確定するか、別の名前を入力してEnterで確定します。
 - 標準右クリックメニュー（`IContextMenu2/3`）、既定アプリで開く、プロパティ、パスのコピー。「送る」「プログラムから開く」「7-Zip」等はWindows側の登録に従います。
 - Windowsのデータオブジェクトでファイルのドラッグを開始。外部からのドロップは確認後に現在のフォルダーへコピーします。
 - 通常のフォルダー表示はシェル変更通知で更新。ディレクトリ読み込みやファイル操作はワーカーで処理し、古い結果は採用しません。
@@ -199,12 +201,11 @@ rustup toolchain install 1.88.0 --profile minimal --component rustfmt --componen
 cargo +1.88.0 fmt --all -- --check
 cargo +1.88.0 test --locked --all-targets --target x86_64-pc-windows-msvc
 cargo +1.88.0 clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
-cargo +1.88.0 build --locked --release --target x86_64-pc-windows-msvc
-.\target\x86_64-pc-windows-msvc\release\rfm.exe
+.\build-release.ps1
+.\target\release\rfm.exe
 ```
 
-`cargo build`だけではdebug版のみ更新され、release版のexeは更新されません。普段起動するexeと同じ構成（`--release`の有無と`--target`）でビルドし、その生成物で動作確認してください。debug版で確認した修正は、release版を再ビルドするまで既存のrelease版には反映されません。
+ローカルのリリースビルドには `.\build-release.ps1` を使用してください。ビルド成功後、`target\x86_64-pc-windows-msvc\release\rfm.exe` でタスクバーのピン留め先 `target\release\rfm.exe` を上書きします。`cargo build` だけではこのコピーは行われません。
 
 GitHub Actionsでは`main`へのpush、`main`宛てのpull request、`v*`タグで同じ検証とリリースビルドを行い、Windowsホストランナーに既存のSDKを使用します。配布用exeはVCランタイムを静的リンクします。リリースタグは`v`とCargoのパッケージバージョンを連結した値と完全一致させます。リリースjobはドラフトに両アセットをアップロードし、すべて成功してから最新リリースとして公開します。exeとチェックサムはCIのworkflow artifactにも保存します。各実行の結果は[Actions](https://github.com/dikmri/rfm/actions/workflows/windows.yml)で確認できます。
 

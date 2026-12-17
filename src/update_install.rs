@@ -127,7 +127,10 @@ impl WireRestart {
         let mut total = 0usize;
         for value in &self.folders {
             total = total.saturating_add(value.len());
-            validate_absolute(&from_wide(value))?;
+            let folder = from_wide(value);
+            if folder.as_os_str() != crate::PC_LOCATION {
+                validate_absolute(&folder)?;
+            }
         }
         if total > 200_000 {
             return Err(invalid(tr!(
@@ -1972,6 +1975,21 @@ mod tests {
         assert_eq!(restored.folders[0], path);
         assert_eq!(restored.folders[1], PathBuf::from("C:\\日本語\\資料"));
         assert_eq!(restored.active, 1);
+    }
+
+    #[test]
+    fn restart_accepts_only_the_exact_pc_location_as_a_virtual_tab() {
+        for (path, valid) in [
+            (crate::PC_LOCATION, true),
+            (r"shell:MyComputerFolder\other", false),
+        ] {
+            let restart = WireRestart::from_restart(Restart {
+                folders: vec![PathBuf::from(path)],
+                active: 0,
+                japanese: false,
+            });
+            assert_eq!(restart.is_ok(), valid);
+        }
     }
 
     #[test]
