@@ -25,6 +25,8 @@ use windows_sys::{
 pub const TAB_SELECT: u32 = WM_APP + 10;
 pub const TAB_CLOSE: u32 = WM_APP + 11;
 pub const TAB_NEW: u32 = WM_APP + 12;
+pub const SIDEBAR_TOGGLE: u32 = WM_APP + 13;
+const DISCLOSURE_WIDTH: i32 = 20;
 
 #[derive(Clone, Copy)]
 pub struct Style {
@@ -1050,7 +1052,7 @@ unsafe extern "system" fn sidebar_host_proc(
                 0
             }
             WM_COMMAND | WM_NOTIFY | WM_DRAWITEM | WM_MEASUREITEM | WM_CONTEXTMENU
-            | WM_CTLCOLORLISTBOX => SendMessageW(GetParent(hwnd), message, w, l),
+            | WM_CTLCOLORLISTBOX | SIDEBAR_TOGGLE => SendMessageW(GetParent(hwnd), message, w, l),
             WM_ERASEBKGND => 1,
             _ => DefWindowProcW(hwnd, message, w, l),
         }
@@ -1091,7 +1093,14 @@ pub fn style_sidebar(hwnd: HWND, style: Style) {
     }
 }
 
-pub fn draw_sidebar(item: &DRAWITEMSTRUCT, label: &[u16], glyph: u16, section: bool, style: Style) {
+pub fn draw_sidebar(
+    item: &DRAWITEMSTRUCT,
+    label: &[u16],
+    glyph: u16,
+    image: Option<i32>,
+    expanded: Option<bool>,
+    style: Style,
+) {
     unsafe {
         let dc = item.hDC;
         let saved = SaveDC(dc);
@@ -1103,14 +1112,14 @@ pub fn draw_sidebar(item: &DRAWITEMSTRUCT, label: &[u16], glyph: u16, section: b
         } else {
             matches!(&(*ptr).kind, Kind::Sidebar { hover } if *hover >= 0 && *hover as u32 == item.itemID)
         };
-        let selected = item.itemState & ODS_SELECTED != 0 && !section;
+        let selected = item.itemState & ODS_SELECTED != 0;
         let body = rect(
             r.left + px(style, 1),
             r.top,
             r.right - px(style, 1),
             r.bottom,
         );
-        if selected || (hot && !section) {
+        if selected || hot {
             rounded(
                 dc,
                 body,
@@ -1118,47 +1127,48 @@ pub fn draw_sidebar(item: &DRAWITEMSTRUCT, label: &[u16], glyph: u16, section: b
                 px(style, 1),
             );
         }
-        let text_left = if section {
-            r.left + px(style, 8)
-        } else {
-            r.left + px(style, 36)
-        };
-        if glyph != 0 {
-            let size = px(style, 16).min(r.bottom - r.top).max(1);
-            let x = r.left + px(style, 13);
-            let y = r.top + (r.bottom - r.top - size) / 2;
-            let bounds = rect(x, y, x + size, y + size);
-            if !icons::from_glyph(glyph)
-                .is_some_and(|icon| icons::draw(dc, icon, bounds, true, false, false))
-            {
-                text(
-                    dc,
-                    style.icons,
-                    &[glyph],
-                    bounds,
-                    if selected { ACCENT } else { MUTED },
-                    DT_CENTER,
-                );
+        let arrow_right = r.left + px(style, DISCLOSURE_WIDTH);
+        if let Some(open) = expanded {
+            let x = (r.left + arrow_right) / 2;
+            let y = (r.top + r.bottom) / 2;
+            let d = px(style, 4);
+            let color = if selected { ACCENT } else { MUTED };
+            if open {
+                line(dc, (x - d, y - d / 2), (x, y + d / 2), color);
+                line(dc, (x, y + d / 2), (x + d + 1, y - d / 2 - 1), color);
+            } else {
+                line(dc, (x - d / 2, y - d), (x + d / 2, y), color);
+                line(dc, (x + d / 2, y), (x - d / 2 - 1, y + d + 1), color);
             }
+        }
+        let size = px(style, 16).min(r.bottom - r.top).max(1);
+        let x = arrow_right + px(style, if expanded.is_some() { 2 } else { 18 });
+        let y = r.top + (r.bottom - r.top - size) / 2;
+        let bounds = rect(x, y, x + size, y + size);
+        if let Some(index) = image {
+            draw_shell_icon(dc, bounds, index, style);
+        } else if glyph != 0
+            && !icons::from_glyph(glyph)
+                .is_some_and(|icon| icons::draw(dc, icon, bounds, true, false, false))
+        {
+            text(
+                dc,
+                style.icons,
+                &[glyph],
+                bounds,
+                if selected { ACCENT } else { MUTED },
+                DT_CENTER,
+            );
         }
         text(
             dc,
             style.font,
             label,
-            rect(
-                if section && glyph != 0 {
-                    r.left + px(style, 48)
-                } else {
-                    text_left
-                },
-                r.top,
-                r.right - px(style, 13),
-                r.bottom,
-            ),
-            if section { MUTED } else { INK },
+            rect(x + px(style, 23), r.top, r.right - px(style, 13), r.bottom),
+            INK,
             DT_END_ELLIPSIS,
         );
-        if !section && item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+        if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
             DrawFocusRect(
                 dc,
                 &rect(
@@ -1205,6 +1215,22 @@ unsafe fn control_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT
         return DefSubclassProc(hwnd, msg, w, l);
     }
     match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if matches!((*ptr).kind, Kind::Sidebar { .. }) => {
+            let (x, y) = point(l);
+            if (0..px((*ptr).style, DISCLOSURE_WIDTH)).contains(&x) {
+                let row = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, l) as usize;
+                let mut area: RECT = zeroed();
+                // LB_ITEMFROMPOINT also returns the nearest row in empty space.
+                if row <= 0xffff
+                    && SendMessageW(hwnd, LB_GETITEMRECT, row, &mut area as *mut _ as LPARAM)
+                        != LB_ERR as LRESULT
+                    && (area.top..area.bottom).contains(&y)
+                    && SendMessageW(GetParent(hwnd), SIDEBAR_TOGGLE, row, hwnd as LPARAM) != 0
+                {
+                    return 0;
+                }
+            }
+        }
         WM_MOUSEMOVE => {
             // LB_ITEMFROMPOINT can synchronously send owner-draw callbacks. No
             // userdata reference spans that send or the default subclass call.

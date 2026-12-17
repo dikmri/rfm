@@ -1,6 +1,6 @@
 use crate::{
-    actions, breadcrumb, chrome, directory_events, fs, icons, preferences, preview, quick_access,
-    settings, shell, terminal, update_install, update_net, update_ui,
+    Overview, actions, breadcrumb, chrome, directory_events, fs, icons, preferences, preview,
+    quick_access, settings, shell, terminal, update_install, update_net, update_ui,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -151,14 +151,14 @@ impl DriveSpace {
     }
 }
 
-struct PcItem {
+struct OverviewItem {
     place: Place,
     drive: Option<Box<DriveSpace>>,
 }
 
 enum Listing {
     Files(Vec<ListedEntry>, usize),
-    Pc(Vec<PcItem>),
+    Pc(Vec<OverviewItem>),
 }
 
 impl Row {
@@ -187,11 +187,12 @@ struct Display {
     item_checks: bool,
     tab_id: u64,
     rename_allowed: bool,
-    pc: bool,
+    overview: Option<Overview>,
 }
 
 struct SidebarDisplay {
     places: Rc<Vec<Place>>,
+    collapsed: [bool; 2],
     style: chrome::Style,
     icon_theme: settings::IconTheme,
 }
@@ -276,16 +277,12 @@ impl Tab {
         }
     }
 
-    fn is_pc(&self) -> bool {
-        self.path.as_os_str() == crate::PC_LOCATION
+    fn is_overview(&self) -> bool {
+        Overview::at(&self.path).is_some()
     }
 
     fn display_path(&self) -> &Path {
-        if self.is_pc() {
-            Path::new("PC")
-        } else {
-            &self.path
-        }
+        Overview::at(&self.path).map_or(&self.path, |location| Path::new(location.label()))
     }
 
     fn select_duplicate(&mut self) -> bool {
@@ -358,6 +355,23 @@ impl Tab {
         self.selected = std::mem::take(&mut visit.selected);
         self.scroll = visit.scroll;
         true
+    }
+
+    fn show_quick_access(&mut self, pins: &[quick_access::Pin]) {
+        self.rows = Rc::new(
+            pins.iter()
+                .map(|pin| {
+                    overview_row(OverviewItem {
+                        place: Place::pin(pin),
+                        drive: None,
+                    })
+                })
+                .collect(),
+        );
+        self.order = (0..self.rows.len()).collect();
+        self.skipped = 0;
+        self.loading = false;
+        self.rebuild();
     }
 
     fn sort_entries(&mut self) {
@@ -492,8 +506,20 @@ struct Place {
     // Structure/labels stay immutable for reentrant owner-draw callbacks. Only
     // this UI-thread-owned cell changes when the native icon arrives.
     image: Cell<Option<i32>>,
-    path: Option<PathBuf>,
+    path: PathBuf,
     quick: bool,
+}
+
+impl Place {
+    fn pin(pin: &quick_access::Pin) -> Self {
+        Self {
+            label: wide(&pin.name),
+            glyph: 0,
+            path: pin.path.clone(),
+            image: Cell::new(Some(pin.image)),
+            quick: true,
+        }
+    }
 }
 
 fn sidebar_position(
@@ -502,11 +528,7 @@ fn sidebar_position(
     selected: usize,
     top: usize,
 ) -> (Option<usize>, usize) {
-    let same_place = |old: &Place, new: &Place| {
-        old.quick == new.quick
-            && old.path == new.path
-            && (old.path.is_some() || old.label == new.label)
-    };
+    let same_place = |old: &Place, new: &Place| old.quick == new.quick && old.path == new.path;
     let selected = previous
         .get(selected)
         .and_then(|old| places.iter().position(|new| same_place(old, new)));
@@ -548,6 +570,7 @@ struct App {
     active: usize,
     next_id: u64,
     shortcuts: Rc<Vec<Place>>,
+    collapsed: [bool; 2],
     show_hidden: bool,
     busy: bool,
     update_checking: bool,
@@ -721,7 +744,7 @@ fn personal_folders(resolve_icons: bool) -> Vec<Place> {
                 image: Cell::new(Some(
                     fallback.unwrap_or_else(|| shell::folder_icon_index(&path)),
                 )),
-                path: Some(path),
+                path,
                 quick: false,
             });
         }
@@ -734,7 +757,7 @@ fn drive_place(path: PathBuf) -> Place {
         label: wide(drive_label(&path)),
         glyph: 0,
         image: Cell::new(drive_icon(&path)),
-        path: Some(path),
+        path,
         quick: false,
     }
 }
@@ -750,13 +773,13 @@ fn list_pc(cancel: &AtomicBool) -> io::Result<Listing> {
     let _apartment = quick_access::Apartment::sta()?;
     let mut items: Vec<_> = personal_folders(true)
         .into_iter()
-        .map(|place| PcItem { place, drive: None })
+        .map(|place| OverviewItem { place, drive: None })
         .collect();
     for path in fs::drives() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        items.push(PcItem {
+        items.push(OverviewItem {
             drive: Some(Box::new(DriveSpace::query(&path))),
             place: drive_place(path),
         });
@@ -764,10 +787,12 @@ fn list_pc(cancel: &AtomicBool) -> io::Result<Listing> {
     Ok(Listing::Pc(items))
 }
 
-fn pc_row(PcItem { place, drive }: PcItem) -> Row {
-    let path = place.path.expect("PC items have filesystem paths");
+fn overview_row(OverviewItem { place, drive }: OverviewItem) -> Row {
+    let path = place.path;
     let name = OsString::from_wide(&place.label[..place.label.len() - 1]);
-    let kind = if drive.is_some() {
+    let kind = if place.quick {
+        tr!("フォルダー", "Folder")
+    } else if drive.is_some() {
         tr!("デバイスとドライブ", "Devices and drives")
     } else {
         tr!("個人フォルダー", "Personal folders")
@@ -1115,6 +1140,7 @@ impl App {
                 active: 0,
                 next_id: 1,
                 shortcuts: Rc::new(Vec::new()),
+                collapsed: [false; 2],
                 show_hidden: false,
                 busy: false,
                 update_checking: false,
@@ -1137,7 +1163,7 @@ impl App {
                 show_toolbar: false,
                 show_extensions: true,
                 item_checks: false,
-                sidebar_width: 152,
+                sidebar_width: 184,
                 resizing_side: false,
                 preview: None,
                 preview_visible: false,
@@ -1353,39 +1379,57 @@ impl App {
         SIDEBAR.with(|display| {
             *display.borrow_mut() = Some(SidebarDisplay {
                 places: self.shortcuts.clone(),
+                collapsed: self.collapsed,
                 style: self.style(),
                 icon_theme: self.icon_theme,
             })
         });
     }
 
+    fn toggle_section(&mut self, index: usize) -> bool {
+        let Some(section) = self
+            .shortcuts
+            .get(index)
+            .and_then(|place| Overview::at(&place.path))
+        else {
+            return false;
+        };
+        let collapsed = &mut self.collapsed[section as usize];
+        *collapsed = !*collapsed;
+        self.refresh_places();
+        true
+    }
+
     fn refresh_places(&mut self) {
-        let mut shortcuts = Vec::with_capacity(self.pins.len() + 2 + self.pc_places.len());
+        let quick = !self.collapsed[Overview::Quick as usize];
+        let pc = !self.collapsed[Overview::Pc as usize];
+        let mut shortcuts = Vec::with_capacity(
+            2 + if quick { self.pins.len() } else { 0 } + if pc { self.pc_places.len() } else { 0 },
+        );
         shortcuts.push(Place {
-            label: wide(tr!("クイック アクセス", "Quick access")),
-            glyph: 0,
-            path: None,
+            label: wide(Overview::Quick.label()),
+            glyph: 0xE734,
+            path: PathBuf::from(crate::QUICK_LOCATION),
             image: Cell::new(None),
             quick: false,
         });
-        for pin in &self.pins {
-            shortcuts.push(Place {
-                label: wide(&pin.name),
-                glyph: 0,
-                path: Some(pin.path.clone()),
-                image: Cell::new(Some(pin.image)),
-                quick: true,
-            });
+        if quick {
+            shortcuts.extend(self.pins.iter().map(Place::pin));
         }
         shortcuts.push(Place {
-            label: wide("PC"),
+            label: wide(Overview::Pc.label()),
             glyph: 0xE7F8,
-            path: Some(PathBuf::from(crate::PC_LOCATION)),
+            path: PathBuf::from(crate::PC_LOCATION),
             image: Cell::new(None),
             quick: false,
         });
-        shortcuts.extend(self.pc_places.iter().cloned());
+        if pc {
+            shortcuts.extend(self.pc_places.iter().cloned());
+        }
         if *self.shortcuts == shortcuts {
+            // Even an empty section can change its arrow direction.
+            self.publish_places();
+            unsafe { InvalidateRect(self.side, null(), 0) };
             return;
         }
 
@@ -1407,7 +1451,7 @@ impl App {
             }
             SendMessageW(self.side, LB_SETTOPINDEX, restored_top, 0);
             SendMessageW(self.side, WM_SETREDRAW, 1, 0);
-            InvalidateRect(self.side, null(), 0);
+            InvalidateRect(self.side, null(), 1);
         }
     }
 
@@ -1519,6 +1563,17 @@ impl App {
         });
     }
 
+    fn refresh_quick_tabs(&mut self) {
+        for index in 0..self.tabs.len() {
+            if Overview::at(&self.tabs[index].path) == Some(Overview::Quick) {
+                if index == self.active {
+                    self.save_selection();
+                }
+                self.reload(index);
+            }
+        }
+    }
+
     fn apply_place_icon(&mut self, path: &Path, image: i32) {
         for pin in &mut self.pins {
             if pin.path.as_path() == path {
@@ -1526,7 +1581,7 @@ impl App {
             }
         }
         for place in &self.pc_places {
-            if place.path.as_deref() == Some(path) {
+            if place.path == path {
                 place.image.set(Some(image));
             }
         }
@@ -1534,9 +1589,7 @@ impl App {
             let mut client: RECT = zeroed();
             GetClientRect(self.side, &mut client);
             for (index, place) in self.shortcuts.iter().enumerate() {
-                if place.path.as_deref() != Some(path)
-                    || place.image.replace(Some(image)) == Some(image)
-                {
+                if place.path != path || place.image.replace(Some(image)) == Some(image) {
                     continue;
                 }
                 let mut row: RECT = zeroed();
@@ -1560,7 +1613,7 @@ impl App {
     }
 
     fn arm_watcher(&mut self, index: usize) {
-        if self.tabs[index].is_pc() {
+        if self.tabs[index].is_overview() {
             self.tabs[index].watch_error = None;
             return;
         }
@@ -1655,10 +1708,7 @@ impl App {
                 }
             }
         };
-        let path = self
-            .shortcuts
-            .get(index)
-            .and_then(|place| place.path.clone());
+        let path = self.shortcuts.get(index).map(|place| place.path.clone());
         let folder = path.as_ref().is_some_and(|path| path.is_absolute());
         let removable = self.shortcuts.get(index).is_some_and(|place| place.quick)
             && path.as_ref().is_some_and(|path| {
@@ -1746,7 +1796,7 @@ impl App {
                 (ID_SORT_NAME, tr!("名前", "Name")),
                 (
                     ID_SORT_DATE,
-                    if self.current().is_pc() {
+                    if Overview::at(&self.current().path) == Some(Overview::Pc) {
                         tr!("空き領域", "Free space")
                     } else {
                         tr!("更新日時", "Date modified")
@@ -2050,7 +2100,7 @@ impl App {
             let folder = match entry {
                 Some(entry) if entry.is_dir => entry.path.as_path(),
                 Some(entry) => entry.path.parent().unwrap_or(&tab.path),
-                None if tab.is_pc() => return,
+                None if tab.is_overview() => return,
                 None => &tab.path,
             };
             self.open_terminal(folder);
@@ -2188,13 +2238,8 @@ impl App {
             .shortcuts
             .iter()
             .enumerate()
-            .filter_map(|(i, place)| {
-                place
-                    .path
-                    .as_ref()
-                    .filter(|path| self.current().path.starts_with(path))
-                    .map(|path| (i, path.components().count()))
-            })
+            .filter(|(_, place)| self.current().path.starts_with(&place.path))
+            .map(|(i, place)| (i, place.path.components().count()))
             .max_by_key(|(_, depth)| *depth)
             .map(|(i, _)| i);
         unsafe {
@@ -2228,8 +2273,8 @@ impl App {
         }
     }
 
-    fn location_columns(&self, pc: bool) {
-        let (date, size, sort_date) = if pc {
+    fn location_columns(&self, overview: Option<Overview>) {
+        let (date, size, sort_date) = if overview == Some(Overview::Pc) {
             (
                 tr!("空き領域", "Free space"),
                 tr!("合計サイズ", "Total size"),
@@ -2266,32 +2311,55 @@ impl App {
                 ..zeroed()
             };
             SetMenuItemInfoW(menu, ID_SORT_DATE as u32, 0, &item);
+            let quick = overview == Some(Overview::Quick);
+            EnableWindow(self.buttons[10], (!quick) as i32);
+            for id in [
+                ID_SORT_NAME,
+                ID_SORT_DATE,
+                ID_SORT_TYPE,
+                ID_SORT_SIZE,
+                ID_SORT_REVERSE,
+            ] {
+                EnableMenuItem(menu, id as u32, if quick { MF_GRAYED } else { MF_ENABLED });
+            }
             for &id in FOLDER_ONLY_COMMANDS {
-                EnableMenuItem(menu, id as u32, if pc { MF_GRAYED } else { MF_ENABLED });
+                EnableMenuItem(
+                    menu,
+                    id as u32,
+                    if overview.is_some() {
+                        MF_GRAYED
+                    } else {
+                        MF_ENABLED
+                    },
+                );
             }
         }
     }
 
     fn render_list(&self) {
         let tab = self.current();
-        let pc = tab.is_pc();
+        let overview = Overview::at(&tab.path);
         let changed = DISPLAY.with(|display| {
-            let changed = display.borrow().as_ref().is_some_and(|old| old.pc) != pc;
+            let changed = display.borrow().as_ref().and_then(|old| old.overview) != overview;
             *display.borrow_mut() = Some(Display {
                 rows: tab.rows.clone(),
                 view: tab.view.clone(),
                 show_extensions: self.show_extensions,
                 item_checks: self.item_checks,
                 tab_id: tab.id,
-                rename_allowed: !self.busy && !tab.loading && !pc,
-                pc,
+                rename_allowed: !self.busy && !tab.loading && overview.is_none(),
+                overview,
             });
             changed
         });
         if changed {
-            self.location_columns(pc);
+            self.location_columns(overview);
         }
-        let view_mode = if pc { LV_VIEW_DETAILS } else { tab.view_mode };
+        let view_mode = match overview {
+            Some(Overview::Pc) => LV_VIEW_DETAILS,
+            Some(Overview::Quick) => LV_VIEW_LIST,
+            None => tab.view_mode,
+        };
         unsafe {
             SendMessageW(self.list, LVM_SETVIEW, view_mode as usize, 0);
             let view_command = match view_mode {
@@ -2368,7 +2436,10 @@ impl App {
                 self.buttons[1],
                 (tab.history_at + 1 < tab.history.len()) as i32,
             );
-            EnableWindow(self.buttons[2], (!pc && tab.path.parent().is_some()) as i32);
+            EnableWindow(
+                self.buttons[2],
+                (overview.is_none() && tab.path.parent().is_some()) as i32,
+            );
         }
         self.sort_indicator();
         self.update_status();
@@ -2417,10 +2488,10 @@ impl App {
     fn navigate(&mut self, path: PathBuf) {
         self.cancel_rename();
         self.save_selection();
-        let path = if path.is_absolute() || path.as_os_str() == crate::PC_LOCATION {
+        let path = if path.is_absolute() || Overview::at(&path).is_some() {
             path
-        } else if self.current().is_pc() {
-            if path == Path::new("PC") {
+        } else if self.current().is_overview() {
+            if path == self.current().display_path() {
                 return;
             }
             home().join(path)
@@ -2450,8 +2521,8 @@ impl App {
             let end = (tab.history_at + 11).min(tab.history.len());
             let start = end.saturating_sub(20);
             for (offset, visit) in tab.history[start..end].iter().enumerate().rev() {
-                let label = if visit.path.as_os_str() == crate::PC_LOCATION {
-                    "PC".to_owned()
+                let label = if let Some(location) = Overview::at(&visit.path) {
+                    location.label().to_owned()
                 } else {
                     visit.path.to_string_lossy().replace('&', "&&")
                 };
@@ -2508,8 +2579,15 @@ impl App {
         let tab = &mut self.tabs[index];
         tab.cancel.store(true, Ordering::Relaxed);
         tab.request += 1;
-        tab.loading = true;
         tab.error = None;
+        if Overview::at(&tab.path) == Some(Overview::Quick) {
+            tab.show_quick_access(&self.pins);
+            if index == self.active {
+                self.show_current();
+            }
+            return;
+        }
+        tab.loading = true;
         if !tab.inflight {
             self.start_listing(index);
         }
@@ -2633,7 +2711,9 @@ impl App {
                     };
                     self.tabs[index].inflight = false;
                     if self.tabs[index].request != request {
-                        self.start_listing(index);
+                        if self.tabs[index].loading {
+                            self.start_listing(index);
+                        }
                         continue;
                     }
                     self.tabs[index].loading = false;
@@ -2641,7 +2721,7 @@ impl App {
                         Ok(Listing::Pc(places)) => {
                             self.tabs[index].skipped = 0;
                             self.tabs[index].rows =
-                                Rc::new(places.into_iter().map(pc_row).collect());
+                                Rc::new(places.into_iter().map(overview_row).collect());
                             self.tabs[index].sort_entries();
                         }
                         Ok(Listing::Files(entries, skipped)) => {
@@ -2786,17 +2866,15 @@ impl App {
                             // Keep already resolved artwork while this generation
                             // rechecks the real folder icons in the background.
                             for pin in &mut pins {
-                                if let Some(image) = self.shortcuts.iter().find_map(|place| {
-                                    (place.path.as_deref() == Some(pin.path.as_path()))
-                                        .then_some(place.image.get())
-                                        .flatten()
-                                }) {
-                                    pin.image = image;
+                                if let Some(old) = self.pins.iter().find(|old| old.path == pin.path)
+                                {
+                                    pin.image = old.image;
                                 }
                             }
                             self.pins = pins;
                             self.pin_error = None;
                             self.refresh_places();
+                            self.refresh_quick_tabs();
                             // On startup/F5, resolve the six standard sidebar
                             // icons before unrelated pins can block their worker.
                             if !self.pc_refresh_requested {
@@ -2821,7 +2899,7 @@ impl App {
                     }
                     for place in &mut places {
                         if place.glyph != 0
-                            && let Some(image) = self.shortcuts.iter().find_map(|old| {
+                            && let Some(image) = self.pc_places.iter().find_map(|old| {
                                 (old.path == place.path)
                                     .then_some(old.image.get())
                                     .flatten()
@@ -2833,7 +2911,7 @@ impl App {
                     let paths = places
                         .iter()
                         .filter(|place| place.glyph != 0)
-                        .filter_map(|place| place.path.clone())
+                        .map(|place| place.path.clone())
                         .chain(self.pins.iter().map(|pin| pin.path.clone()))
                         .collect();
                     self.pc_places = places;
@@ -2853,18 +2931,16 @@ impl App {
                     path,
                     image,
                 } => {
-                    if generation != self.pins_generation
-                        || !self
-                            .shortcuts
-                            .iter()
-                            .any(|place| place.path.as_deref() == Some(path.as_path()))
-                    {
+                    if generation != self.pins_generation {
                         continue;
                     }
                     self.apply_place_icon(&path, image);
                 }
                 Completion::PlaceIconsFinished { generation, result } => {
                     self.pin_icons_pending = false;
+                    if generation == self.pins_generation {
+                        self.refresh_quick_tabs();
+                    }
                     if generation == self.pins_generation
                         && let Err(error) = result
                     {
@@ -2915,7 +2991,7 @@ impl App {
         let tab = self.current();
         DISPLAY.with(|display| {
             if let Some(display) = display.borrow_mut().as_mut() {
-                display.rename_allowed = !self.busy && !tab.loading && !tab.is_pc();
+                display.rename_allowed = !self.busy && !tab.loading && !tab.is_overview();
             }
         });
         let mut status = if self.busy {
@@ -2966,7 +3042,7 @@ impl App {
             };
             if count == 0 {
                 total
-            } else if tab.is_pc() {
+            } else if tab.is_overview() {
                 tr_format!(
                     "{total}    |    {count} 個を選択",
                     "{total}    |    {count} selected"
@@ -3012,7 +3088,7 @@ impl App {
         }
         unsafe {
             let selected = SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0);
-            let writable = !self.busy && !tab.is_pc();
+            let writable = !self.busy && !tab.is_overview();
             EnableWindow(self.buttons[6], (selected > 0 && !self.busy) as i32);
             for index in [5, 9] {
                 EnableWindow(self.buttons[index], (selected > 0 && writable) as i32);
@@ -3148,9 +3224,9 @@ impl App {
         {
             return;
         }
-        let pc = self.current().is_pc();
+        let overview = self.current().is_overview();
         for path in paths {
-            if pc || path.is_dir() {
+            if overview || path.is_dir() {
                 if new_tab {
                     self.add_tab(path);
                 } else {
@@ -3300,11 +3376,11 @@ impl App {
             return;
         }
         match id {
-            _ if self.current().is_pc() && FOLDER_ONLY_COMMANDS.contains(&id) => return,
+            _ if self.current().is_overview() && FOLDER_ONLY_COMMANDS.contains(&id) => return,
             ID_CHECK_UPDATES => self.check_updates(true),
             ID_SETTINGS => {
                 self.cancel_rename();
-                let fallback = self.current().is_pc().then(home);
+                let fallback = self.current().is_overview().then(home);
                 let folder = fallback.as_deref().unwrap_or(&self.current().path);
                 if let Err(err) = preferences::show(self.hwnd, self.font, folder) {
                     error(self.hwnd, err);
@@ -3411,7 +3487,7 @@ impl App {
             }
             ID_PROPERTIES => {
                 let paths = self.selected_paths();
-                if paths.is_empty() && self.current().is_pc() {
+                if paths.is_empty() && self.current().is_overview() {
                     return;
                 }
                 let path = paths.first().unwrap_or(&self.current().path);
@@ -3471,7 +3547,7 @@ impl App {
                     .filter(|path| path.is_dir())
                     .collect();
                 if paths.is_empty() {
-                    if self.current().is_pc() {
+                    if self.current().is_overview() {
                         return;
                     }
                     paths.push(self.current().path.clone());
@@ -3676,7 +3752,7 @@ impl App {
         }
         if key == VK_RETURN && focus == self.search {
             let query = text(self.search);
-            if !self.current().is_pc() && !query.trim().is_empty() {
+            if !self.current().is_overview() && !query.trim().is_empty() {
                 self.save_selection();
                 let tab = self.current_mut();
                 tab.filter = query;
@@ -3757,7 +3833,7 @@ impl App {
 
     fn context_menu(&mut self, x: i32, y: i32) {
         let selected = self.selected_paths();
-        if self.current().is_pc() {
+        if self.current().is_overview() {
             unsafe {
                 let menu = CreatePopupMenu();
                 if !selected.is_empty() {
@@ -3849,7 +3925,7 @@ impl App {
                 paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
             }
             DragFinish(drop);
-            if self.busy || self.current().is_pc() || paths.is_empty() {
+            if self.busy || self.current().is_overview() || paths.is_empty() {
                 return;
             }
             if confirm(
@@ -4009,29 +4085,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         return;
                     };
                     let style = display.style;
+                    let image = place.image.get().filter(|_| {
+                        display.icon_theme == settings::IconTheme::Windows || place.glyph == 0
+                    });
                     chrome::draw_sidebar(
                         item,
                         &place.label,
-                        if display.icon_theme == settings::IconTheme::Windows
-                            && place.image.get().is_some()
-                        {
-                            0
-                        } else {
-                            place.glyph
-                        },
-                        place.path.is_none(),
+                        place.glyph,
+                        image,
+                        Overview::at(&place.path)
+                            .map(|section| !display.collapsed[section as usize]),
                         style,
                     );
-                    if let Some(image) = place.image.get()
-                        && (display.icon_theme == settings::IconTheme::Windows || place.glyph == 0)
-                    {
-                        let icon = RECT {
-                            left: item.rcItem.left + 12 * style.dpi as i32 / 96,
-                            right: item.rcItem.left + 30 * style.dpi as i32 / 96,
-                            ..item.rcItem
-                        };
-                        chrome::draw_shell_icon(item.hDC, icon, image, style);
-                    }
                 });
                 return 1;
             }
@@ -4112,11 +4177,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     if info.item.mask & LVIF_TEXT != 0 {
                         let mut cell = CellText::new();
                         let value = match info.item.iSubItem {
-                            1 if display.pc => row
+                            1 if display.overview == Some(Overview::Pc) => row
                                 .drive
                                 .as_ref()
                                 .map_or(&[0][..], |d| d.free_text.as_slice()),
-                            3 if display.pc => row
+                            3 if display.overview == Some(Overview::Pc) => row
                                 .drive
                                 .as_ref()
                                 .map_or(&[0][..], |d| d.total_text.as_slice()),
@@ -4283,6 +4348,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     SetDCBrushColor(dc, color);
                     Some(GetStockObject(DC_BRUSH) as isize)
                 }
+                chrome::SIDEBAR_TOGGLE if l as HWND == app.side => {
+                    Some(app.toggle_section(w) as LRESULT)
+                }
                 chrome::TAB_SELECT => {
                     app.switch_tab(w);
                     Some(0)
@@ -4334,28 +4402,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         app.filter();
                     } else if id == ID_SIDE && notification == LBN_SELCHANGE {
                         let index = SendMessageW(app.side, LB_GETCURSEL, 0, 0) as usize;
-                        let mut target = app
-                            .shortcuts
-                            .get(index)
-                            .and_then(|place| place.path.clone());
-                        if target.is_none() && GetKeyState(VK_DOWN as i32) < 0 {
-                            target = app
-                                .shortcuts
-                                .iter()
-                                .skip(index + 1)
-                                .find_map(|place| place.path.clone());
-                        } else if target.is_none() && GetKeyState(VK_UP as i32) < 0 {
-                            target = app
-                                .shortcuts
-                                .iter()
-                                .take(index)
-                                .rev()
-                                .find_map(|place| place.path.clone());
-                        }
-                        if let Some(path) = target {
-                            app.navigate(path);
-                        } else {
-                            app.sync_sidebar();
+                        if let Some(place) = app.shortcuts.get(index) {
+                            app.navigate(place.path.clone());
                         }
                     } else if notification == 0 {
                         app.command(id);
@@ -4367,7 +4415,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     if header.hwndFrom == app.list {
                         match header.code {
                             NM_DBLCLK => app.open_selected(false),
-                            LVN_BEGINDRAG if !app.current().is_pc() => {
+                            LVN_BEGINDRAG if !app.current().is_overview() => {
                                 let paths = app.selected_paths();
                                 if !paths.is_empty() && !app.busy {
                                     app.busy = true;
@@ -4687,7 +4735,7 @@ pub fn run() {
                 .skip(1)
                 .map(|p| {
                     let path = PathBuf::from(p);
-                    if path.is_absolute() || path.as_os_str() == crate::PC_LOCATION {
+                    if path.is_absolute() || Overview::at(&path).is_some() {
                         path
                     } else {
                         std::env::current_dir()
@@ -4883,23 +4931,23 @@ mod tests {
         assert!(!row.extension_hidden(false));
     }
 
-    fn sidebar_place(label: &str, path: Option<&str>, quick: bool) -> Place {
+    fn sidebar_place(label: &str, path: &str, quick: bool) -> Place {
         Place {
             label: wide(label),
             glyph: 0,
             image: Cell::new(None),
-            path: path.map(PathBuf::from),
+            path: PathBuf::from(path),
             quick,
         }
     }
 
     #[test]
     fn sidebar_refresh_preserves_path_and_section_anchors() {
-        let quick = sidebar_place("クイック アクセス", None, false);
-        let a = sidebar_place("A", Some(r"C:\A"), true);
-        let b = sidebar_place("B", Some(r"C:\B"), true);
-        let pc = sidebar_place("PC", Some(crate::PC_LOCATION), false);
-        let pc_a = sidebar_place("A", Some(r"C:\A"), false);
+        let quick = sidebar_place("クイック アクセス", crate::QUICK_LOCATION, false);
+        let a = sidebar_place("A", r"C:\A", true);
+        let b = sidebar_place("B", r"C:\B", true);
+        let pc = sidebar_place("PC", crate::PC_LOCATION, false);
+        let pc_a = sidebar_place("A", r"C:\A", false);
         let previous = vec![
             quick.clone(),
             a.clone(),
@@ -4911,7 +4959,7 @@ mod tests {
         renamed_b.label = wide("Renamed B");
         let places = vec![
             quick,
-            sidebar_place("New", Some(r"C:\New"), true),
+            sidebar_place("New", r"C:\New", true),
             renamed_b,
             a,
             pc,
@@ -4922,10 +4970,35 @@ mod tests {
     }
 
     #[test]
+    fn quick_access_follows_sidebar_order_and_restores_selection_after_pc() {
+        let pins = ["Z", "A"].map(|name| quick_access::Pin {
+            path: Path::new(r"C:\").join(name),
+            name: name.into(),
+            pinned: Some(true),
+            image: 0,
+        });
+        let mut tab = Tab::new(1, PathBuf::from(crate::QUICK_LOCATION));
+        tab.show_quick_access(&pins);
+        let paths: Vec<_> = tab
+            .view
+            .iter()
+            .map(|&i| tab.rows[i].entry.path.as_path())
+            .collect();
+        assert_eq!(paths, [Path::new(r"C:\Z"), Path::new(r"C:\A")]);
+        tab.selected.push(PathBuf::from(r"C:\A"));
+        tab.visit(PathBuf::from(crate::PC_LOCATION));
+        assert!(tab.travel(false));
+        assert_eq!(tab.display_path(), Path::new(Overview::Quick.label()));
+        assert_eq!(tab.selected, [PathBuf::from(r"C:\A")]);
+        tab.show_quick_access(&[]);
+        assert!(tab.view.is_empty());
+    }
+
+    #[test]
     fn pc_keeps_folders_first_and_distinguishes_full_from_unavailable_drives() {
         let drive = |path, space| {
-            pc_row(PcItem {
-                place: sidebar_place(path, Some(path), false),
+            overview_row(OverviewItem {
+                place: sidebar_place(path, path, false),
                 drive: Some(Box::new(DriveSpace::from_bytes(space))),
             })
         };
@@ -4933,8 +5006,8 @@ mod tests {
         tab.rows = Rc::new(vec![
             drive("A:\\", None),
             drive("B:\\", Some((0, 1 << 30))),
-            pc_row(PcItem {
-                place: sidebar_place("Downloads", Some(r"C:\Downloads"), false),
+            overview_row(OverviewItem {
+                place: sidebar_place("Downloads", r"C:\Downloads", false),
                 drive: None,
             }),
             drive("C:\\", Some((1 << 30, 2 << 30))),
@@ -4956,9 +5029,9 @@ mod tests {
 
     #[test]
     fn sidebar_refresh_anchors_deleted_top_to_next_surviving_row() {
-        let a = sidebar_place("A", Some(r"C:\A"), true);
-        let b = sidebar_place("B", Some(r"C:\B"), true);
-        let c = sidebar_place("C", Some(r"C:\C"), true);
+        let a = sidebar_place("A", r"C:\A", true);
+        let b = sidebar_place("B", r"C:\B", true);
+        let c = sidebar_place("C", r"C:\C", true);
         let previous = vec![a.clone(), b.clone(), c.clone()];
         let places = vec![a, c];
         assert_eq!(sidebar_position(&previous, &places, 1, 1), (None, 1));

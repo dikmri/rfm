@@ -25,6 +25,32 @@ mod update_ui;
 
 // A shell location, never a filesystem destination.
 const PC_LOCATION: &str = "shell:MyComputerFolder";
+const QUICK_LOCATION: &str = "shell:QuickAccess";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overview {
+    Quick,
+    Pc,
+}
+
+impl Overview {
+    fn at(path: &std::path::Path) -> Option<Self> {
+        if path.as_os_str() == PC_LOCATION {
+            Some(Self::Pc)
+        } else if path.as_os_str() == QUICK_LOCATION {
+            Some(Self::Quick)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Quick => tr!("クイック アクセス", "Quick access"),
+            Self::Pc => "PC",
+        }
+    }
+}
 
 fn main() {
     if let Some(code) = update_install::run_helper_if_requested() {

@@ -128,7 +128,7 @@ impl WireRestart {
         for value in &self.folders {
             total = total.saturating_add(value.len());
             let folder = from_wide(value);
-            if folder.as_os_str() != crate::PC_LOCATION {
+            if crate::Overview::at(&folder).is_none() {
                 validate_absolute(&folder)?;
             }
         }
@@ -1978,9 +1978,11 @@ mod tests {
     }
 
     #[test]
-    fn restart_accepts_only_the_exact_pc_location_as_a_virtual_tab() {
+    fn restart_accepts_only_exact_overview_locations_as_virtual_tabs() {
         for (path, valid) in [
             (crate::PC_LOCATION, true),
+            (crate::QUICK_LOCATION, true),
+            (r"shell:QuickAccess\other", false),
             (r"shell:MyComputerFolder\other", false),
         ] {
             let restart = WireRestart::from_restart(Restart {

@@ -99,6 +99,7 @@ Keep the executable in its intended location before pinning it; do not move or d
 
 rfm **shares Windows Quick Access**, rather than maintaining a separate favorites file. Pin/unpin changes therefore also affect Windows' shared list.
 
+- Click the arrow beside **Quick access** or **PC** to expand or collapse that section independently. Click the heading itself to open the Quick Access folders or the PC overview of personal folders and drives.
 - Use **File → Add to Quick Access** to add selected folders, or the current folder if no folder is selected.
 - Use **File → Choose folders to add…** for the Windows multi-folder picker.
 - Right-click navigation-pane entries to open, open in another tab, add, or unpin them. The File menu can also unpin the current folder.
